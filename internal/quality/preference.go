@@ -244,6 +244,10 @@ func (f *preferenceFixture) apply(
 	if err != nil {
 		return memy.Record[Preference, string]{}, err
 	}
+	fence, err := f.engine.Fence(ctx, "host", f.scope, preferencePurpose)
+	if err != nil {
+		return memy.Record[Preference, string]{}, err
+	}
 	// Get intentionally refuses to collapse two conflicted revisions. Select the
 	// receipt's exact canonical revision from a complete eligible snapshot.
 	snapshots, err := fullSnapshot(
@@ -283,21 +287,20 @@ func (f *preferenceFixture) apply(
 	err = f.engine.WithDerivedWrite(
 		ctx,
 		"host",
-		memy.EpochFence{Scope: f.scope, Epoch: r.Epoch},
+		fence,
 		preferencePurpose,
 		[]memy.RevisionRef{{RecordID: r.ID, Revision: r.Revision}},
 		func(ctx context.Context) error {
-			return f.index.Stage(
+			if stageErr := f.index.Stage(
 				ctx,
-				f.scope,
+				fence,
 				memy.Candidate{RecordID: r.ID, Revision: r.Revision, Score: memy.ScoreOf(1), Signals: nil},
-			)
+			); stageErr != nil {
+				return stageErr
+			}
+			return f.index.Acknowledge(ctx, fence, receipt.Visibility)
 		},
 	)
-	if err != nil {
-		return r, err
-	}
-	err = f.index.Acknowledge(ctx, receipt.Visibility)
 	return r, err
 }
 

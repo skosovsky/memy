@@ -13,7 +13,10 @@ import (
 
 // Codec is a versioned deterministic consumer-type encoding. Encode must not
 // depend on map iteration or mutable global state. Decode must reject malformed
-// data rather than interpreting it as a zero value.
+// data rather than interpreting it as a zero value. Version names the meaning of
+// the value as well as its bytes: the engine refuses a stored value of another
+// version with [ErrSchema] before Decode. Change it when a unit or the meaning of
+// a field changes, even if the encoded form stays the same.
 type Codec[T any] interface {
 	Version() string
 	Encode(T) ([]byte, error)
@@ -23,10 +26,12 @@ type Codec[T any] interface {
 // JSONCodec implements deterministic JSON with strict decoding and duplicate
 // object-key rejection and Unicode scalar validation. Generic numbers decode as
 // [json.Number]; explicit numeric fields follow their declared Go type. Consumers
-// may supply another codec for their own types.
+// may supply another codec for their own types. All types share one Version, so
+// it cannot tell two types with the same JSON form apart. Embed it in a named
+// codec with its own Version when a payload or reference has a domain meaning.
 type JSONCodec[T any] struct{}
 
-// Version identifies the payload representation contract.
+// Version identifies the JSON representation only, not the type T.
 func (JSONCodec[T]) Version() string { return "json/v2" }
 
 // Encode canonicalizes map ordering and rejects invalid JSON values.

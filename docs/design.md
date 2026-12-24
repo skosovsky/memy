@@ -16,10 +16,11 @@ The root package and its private helpers have only standard-library dependencies
 `store/sqlite` implement the same transactional port. `reference` provides
 deterministic offline authority, source, clock, index, projection sink and
 scripted provider adapters. `conformance` supplies reusable suites for Store and every implemented port.
-Consumer integrations are typed ports, not dependencies on neighboring ai-libs.
+Consumer integrations are typed ports, not dependencies on neighboring libraries.
 
-Go 1.27.1 is pinned in go.mod and CI. SQLite uses
-github.com/mattn/go-sqlite3 v1.14.52 (isolated in store/sqlite), database/sql,
+Go 1.27.5 is pinned in go.mod and CI. `store/sqlite`, the
+`examples/managed-projections/checkpoint` store and `examples/extraction` use
+`github.com/mattn/go-sqlite3 v1.14.55`, database/sql,
 CGO and a C compiler. Supported verification targets: macOS arm64 locally and
 Linux amd64 CI with CGO. Builds without CGO may use core and memory adapter;
 they must not claim a functional SQLite backend. Driver requirements:
@@ -135,7 +136,18 @@ Proposal state is proposed, accepted, rejected or expired. Expiry is checked
 against the injected clock, not a caller-controlled timestamp.
 
 Accept/Reject is a distinct host-authorized operation. Acceptance binds one
-proposal's digest/revision, actor, scope, authority policy version and expiry.
+proposal's digest/revision, actor, scope, exact purpose, authority policy
+version and expiry. Schema 4 requires the string `purpose`, including an
+explicit empty string when no purpose is specified. Text is case-sensitive
+and never normalized. The proposal digest is independent of this choice.
+Pass the decision returned by `Accept` unchanged. A fresh operation compares
+the stored purpose, supplied acceptance and commit purpose in one transaction.
+A mismatch returns `ErrStaleAcceptance` without reserving the operation ID.
+An authorized new review replaces the previous decision. Changing the purpose
+of an already committed operation returns `ErrConflict`. Reads still require
+independent authorization. JSON Schema validates the parsed value. The wire
+decoder rejects invalid UTF-8 and duplicate keys before field validation.
+The engine compares expiry with its clock at use time.
 Commit accepts an acceptance identity, expected record revision and reconcile
 decision; it revalidates all source references, policy, proposal expiry and
 revocation fences in the canonical transaction. Changed proposal, policy,
@@ -151,6 +163,17 @@ States: active, superseded, conflicted, revoked. Proposals are a separate kind.
 The typed domain resolver supplies claim mapping and the chosen reconcile
 policy: append, duplicate, supersede or conflict. Core never infers identity
 from embeddings or automatically prefers the latest observation.
+
+A record ID is the unit of history and withdrawal. A correction written as the
+next revision of the same ID is withdrawn together with the sources of every
+earlier revision. A correction from an independent source may take a new ID and
+name the old revision only in Related. It then outlives the old source. Except
+for duplicate mode, Related is not a dependency: a fact derived from another record must declare Lineage.
+One commit cannot both supersede a revision and use it as a Lineage input. It
+returns ErrStaleInput for a new ID and ErrInvalid for the same ID.
+The host decides whether sources are independent. A general model that separates
+claim identity from storage identity is deferred, see the
+[domain example](../examples/domain/README.md).
 
 Resolver[P,R,K] accepts a consumer-owned claim key and an authorized Snapshot;
 reference.ResolverFunc supplies an offline policy adapter. The host resolves
@@ -195,6 +218,55 @@ Clock must be monotonic for recorded time within a scope; otherwise fail or
 advance the ledger timestamp by one nanosecond beyond the previous timestamp.
 This is logical monotonic recording order, not a claim that the regressed wall
 clock advanced. Revision identity remains explicit ordering metadata.
+
+### Two dates of one record
+
+ValidAsOf asks when a fact applies. RecordedAsOf asks what the ledger knew.
+They are independent, and access is always checked as of today. For an expense of
+November that was explained on 1 December and corrected on 4 December:
+
+| Question | ValidAsOf | RecordedAsOf | Answer |
+| --- | --- | --- | --- |
+| Known about November on 2 December | 15 November | 2 December | revision 1 |
+| Known about November on 5 December | 15 November | 5 December | revision 2 |
+| Known about November now | 15 November | zero | revision 2 |
+| Known before the first record | 15 November | 30 November | ErrNotFound |
+| The interval ends at 1 December | 1 December | zero | ErrNotFound |
+| Any of these after its source is withdrawn | any | any | ErrNotFound |
+
+Two reads are two answers. A conflict, a change of rights or of a source between
+them affects only the second one, so a pair is neither an atomic snapshot nor
+evidence of what a model has seen. A historical Recall also needs the exact old
+revision in the index. The scenarios are in examples/history.
+
+### History of one record
+
+There is no API that lists superseded revisions. Recorded times strictly grow
+within a scope, so a host can read the newest revision and then ask Get for the
+moment just before its RecordedAt until it reaches revision 1. This costs one
+read of all revisions per step.
+
+The walk fits a record where every revision superseded the previous one of the
+same ID. IncludeConflicts keeps disputed revisions in it. It has limits:
+
+- a record replaced by a record with another ID has no starting point, the older
+  text is readable only at a known date;
+- a revision added to the same ID by Append or Conflict can make Get return
+  ErrUnresolvedConflict;
+- when the newest revision was added by Append or Conflict and is hidden now, the
+  walk starts from an older one and cannot notice it. A gap inside the chain is
+  noticeable;
+- after a withdrawal no date helps.
+
+A temporary paged history read each revision once. It also covered the first two
+kinds and refused the third. It was removed because no known task needs them.
+
+A future API needs a real task for the whole chain and a separate right to read
+superseded text. It must bound revisions and bytes per page, bind the cursor to
+the record ID, scope, actor, policy version, purpose and scope generation, and
+refuse the page when a revision is revoked, expired or lost its source, or when
+an ancestor in its lineage did. A gap must not look like a complete chain.
+Comparing two values stays with the host.
 
 ## Recall and derived views
 
@@ -243,8 +315,10 @@ weight(identity)/(K+rank), with finite positive K/weights; omitted weights mean 
 and unknown/duplicate identities are invalid. Within each backend, duplicate exact
 refs are removed before assigning distinct ranks and cannot add weight or shift
 later ranks. Raw score scales are never added. Ties use record ID then revision.
-Provided child signal scores are retained; a child without a signal uses its
-Candidate.Score as the raw score. Signal ranks are the distinct child list ranks.
+A provided child signal is retained with its own raw score and rank, which may count
+duplicates. A child without a signal gets one with its distinct list rank and no raw
+score: Candidate.Score is not copied into it. The formula always uses the distinct
+rank.
 All component signals survive fusion. Each backend receives MaxCandidates;
 merged output is truncated to the same global bound only after fusion, with an
 explicit truncation flag. Degraded mode may preserve successful backends, but all
@@ -298,8 +372,10 @@ If a still-readable revision changes its projected state during a policy callbac
 delivery returns ErrStaleInput rather than changing the already measured body.
 Input already passed to a trusted host callback remains the disclosure boundary described below.
 
-The reference index has explicit Publish/Acknowledge steps and controllable
-lag/failure; it never silently indexes canonical commits. Waiting for an exact
+The reference index stages a candidate with `Stage(ctx, fence, candidate)`
+and publishes it with `Acknowledge(ctx, fence, token)`. Both calls use the
+same fence. The host controls lag and failure. A canonical commit alone
+does not update the index. Waiting for an exact
 visibility token requires a deadline, respects cancellation and never rolls back
 a canonical write. Acknowledgement promises the declared matching-query visibility,
 not relevance completeness. Sparse/dense adapters connect through Search[Q]; the
@@ -399,10 +475,10 @@ null lists and zero timestamps; unknown fields and omitted fields fail closed.
 Payload/reference bytes are base64 values owned by versioned consumer codecs.
 Schemas constrain wire shape; runtime additionally checks digest equality,
 interval ordering, scope binding, lineage, policy and state transitions.
-The executable schema checks use a pinned test-only validator; core runtime
-continues to use the standard library only.
+The schema checks use a pinned validator that also serves the offline
+`cmd/memy-migrate` command. The core runtime uses the standard library only.
 
-Storage schema v3 has an explicit metadata version. Unsupported versions
+Storage schema v4 has an explicit metadata version. Unsupported versions
 fail on open. Host-owned reviewed imports are explicit; never reinterpret
 unknown valid-time as always or updated-at as valid-from. Payload/reference
 codec migration is consumer-controlled, with recorded source mapping and host
@@ -432,7 +508,9 @@ exact source revisions through the host Sources port. Temporal predicates do not
 bypass this gate: a host that retains immutable historic evidence must validate
 that revision explicitly. Missing/stale evidence and source outages return
 ErrSourceUnavailable with the original cause; they never produce successful
-payload or certified empty results. Consumer rank/project callbacks are followed
+payload or certified empty results. The cause tells an outage from a missing
+or changed source, so the port must not wrap ErrSourceUnavailable, ErrStaleInput,
+ErrRevoked or ErrNotFound in the error of an outage. Consumer rank/project callbacks are followed
 by source and dependency revalidation before returning content.
 
 Acceptance deadlines compare instants (`time.Time.Equal`), independent of
@@ -557,7 +635,7 @@ tombstones have a null decision and no authority policy content. The permanent
 operation ledger continues to store content-free receipts, never CommitRequest.
 
 Identity/decision behavior was introduced with schema 2; the current persisted
-contract uses schema 3. Earlier databases and envelopes are explicitly rejected, never silently reset or
+contract uses schema 4. Earlier databases and envelopes are explicitly rejected, never silently reset or
 migrated. A consumer can provision a fresh database and import reviewed facts
 through normal host-controlled lifecycle, maintaining its current revocations.
 
@@ -654,9 +732,9 @@ The old Store API is replaced directly. Persisted structural changes require a
 new schema version and explicit incompatible-database rejection; no compatibility
 aliases, automatic imports or parallel old/new paths are retained.
 
-The persisted format is schema 3. Database metadata stores a
+The persisted format is schema 4. Database metadata stores a
 random cursor authentication secret and per-scope mutation generations. Only
-schema 3 is supported; earlier envelopes/databases fail
+schema 4 is supported; earlier envelopes/databases fail
 with ErrSchema. Cursor authentication prevents hosts from accidentally forging
 progress or transferring cursors between databases. Prefix/key comparisons use
 exact bytes; cursor encoding preserves key bytes without JSON normalization.
@@ -691,7 +769,7 @@ has been released. A revoke may finish during their callback; final canonical
 revalidation then rejects the result instead of returning its output. A callback
 may already have consumed the earlier permitted input, which is a host boundary.
 
-Historical membership indexes use schema-3 `membership` envelopes containing
+Historical membership indexes use schema-4 `membership` envelopes containing
 only Scope, exact RevisionRef, relation kind (`source`/`lineage`) and MatchID.
 Canonical Commit writes both relation and record lookup keys in the same atomic
 transaction as the revision. Reconciliation state changes preserve historical
@@ -735,7 +813,21 @@ continues after reopen without inventing another canonical revision.
 
 PurgeBatch contains one bounded records chunk and a monotonic Chunk identifier.
 Sink acknowledgement binds sink, operation, epoch and chunk. Late acknowledgements
-cannot accept a different chunk. CanonicalComplete is true only after every
+cannot accept a different chunk. Forget records the original participant names
+in the temporary active purge fence alongside the initial receipt. Each dispatch
+reads the current receipt and checks the original chunk, state and acknowledgement
+by name. A reordered list is valid. Missing, duplicate, invalid or substituted
+names and unexpected additions fail with ErrSchema and leave the fence in place.
+A missing adapter leaves its named participant outstanding. A nonempty chunk
+awaiting acknowledgements must contain an outstanding participant. Its state
+must agree with whether any outstanding response has a blocking error.
+
+Sink I/O runs outside store transactions. The merge reloads the receipt and
+preserves concurrent acknowledgements. PurgeComplete, RevocationCommitted and
+a different chunk end this dispatch pass through the final authorization check.
+A receiver must independently fence commands already in flight by epoch.
+
+CanonicalComplete is true only after every
 canonical cleanup phase; PurgeComplete additionally requires all registered sink
 acknowledgements. Earlier chunk completion does not certify whole-operation
 completion. Receipts never accumulate an unbounded list of all removed record
@@ -759,7 +851,9 @@ operation identity. Results never accumulate all receipts inside the library.
 Each Update stages an independent result delta, merged only after confirmed commit.
 On a later error, the response preserves earlier confirmed BudgetCharged, proposal deletions
 and purge receipts, including pending sink receipts; Complete remains false.
-Rollback and ErrUnknownOutcome exclude that transaction from confirmed counters.
+The receipt from the transaction that starts a purge is available even if the
+next transaction cannot begin. Rollback and ErrUnknownOutcome exclude that
+transaction from confirmed counters.
 Hosts must consume result alongside error and retry the same operation identity.
 A lost response or unknown commit outcome cannot guarantee exactly-once metrics.
 BudgetCharged is charged budget: a successful sink continuation conservatively charges its

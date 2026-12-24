@@ -14,6 +14,8 @@ import (
 // Equal, samples and optional mutable-value probes belong to the host; no domain
 // representation is imposed. Mutation probes verify independent decoded trees
 // and retained Encode buffers. A suite pass does not certify arbitrary callbacks.
+// The suite sees one codec at a time. Codecs of minutes and hours over the same
+// JSON both pass, only their different Version values keep them apart.
 func CodecSuite[T any](
 	t *testing.T,
 	codec memy.Codec[T],

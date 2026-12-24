@@ -25,7 +25,7 @@ func compileSchemas(t *testing.T) map[string]*jsonschema.Schema {
 	}})
 	compiler.AssertFormat()
 	compiler.AssertContent()
-	paths, operationErr := filepath.Glob("schemas/*-v3.schema.json")
+	paths, operationErr := filepath.Glob("schemas/*-v4.schema.json")
 	if operationErr != nil {
 		t.Fatal(operationErr)
 	}
@@ -44,7 +44,7 @@ func compileSchemas(t *testing.T) map[string]*jsonschema.Schema {
 	}
 	compiled := make(map[string]*jsonschema.Schema)
 	for _, kind := range []string{"document", "proposal", "record", "acceptance", "operation", "epoch", "revocation", "purge", "membership", "purge-active", "purge-job", "purge-item", "purge-evidence", "sweep-active", "sweep-job"} {
-		schema, err := compiler.Compile("https://github.com/skosovsky/memy/schemas/" + kind + "-v3.schema.json")
+		schema, err := compiler.Compile("https://github.com/skosovsky/memy/schemas/" + kind + "-v4.schema.json")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -147,11 +147,11 @@ func TestWireSchemaRejectsMalformedEnvelope(t *testing.T) {
 	for _, input := range []string{
 		`{"kind":"epoch","data":{"value":1,"recorded_at":"2026-01-01T00:00:00Z"}}`,
 		`{"schema":1,"kind":"epoch","data":{"value":1,"recorded_at":"2026-01-01T00:00:00Z"}}`,
-		`{"schema":4,"kind":"epoch","data":{"value":1,"recorded_at":"2026-01-01T00:00:00Z"}}`,
-		`{"schema":3,"kind":"epoch","data":{"value":1}}`,
-		`{"schema":3,"kind":"epoch","data":{"value":-1,"recorded_at":"2026-01-01T00:00:00Z"}}`,
-		`{"schema":3,"kind":"epoch","data":{"value":1,"recorded_at":"bad"}}`,
-		`{"schema":3,"kind":"epoch","data":{"value":1,"recorded_at":"2026-01-01T00:00:00Z","unknown":true}}`,
+		`{"schema":5,"kind":"epoch","data":{"value":1,"recorded_at":"2026-01-01T00:00:00Z"}}`,
+		`{"schema":4,"kind":"epoch","data":{"value":1}}`,
+		`{"schema":4,"kind":"epoch","data":{"value":-1,"recorded_at":"2026-01-01T00:00:00Z"}}`,
+		`{"schema":4,"kind":"epoch","data":{"value":1,"recorded_at":"bad"}}`,
+		`{"schema":4,"kind":"epoch","data":{"value":1,"recorded_at":"2026-01-01T00:00:00Z","unknown":true}}`,
 	} {
 		var instance any
 		if err := json.Unmarshal([]byte(input), &instance); err != nil {

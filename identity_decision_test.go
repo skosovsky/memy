@@ -262,8 +262,8 @@ func TestExecutableSchemaIdentityAssertions(t *testing.T) {
 		// Act / Assert: scope and revision identity reject the same forbidden text.
 		scope := map[string]any{"tenant": id, "namespace": "n", "subject": "s"}
 		for _, instance := range []map[string]any{
-			{"schema": memy.SchemaVersion, "kind": "acceptance", "data": map[string]any{"proposal_id": "p", "proposal_revision": 1, "digest": strings.Repeat("a", 64), "actor": "actor", "scope": scope, "policy_version": "v2", "expires_at": "0001-01-01T00:00:00Z"}},
-			{"schema": memy.SchemaVersion, "kind": "acceptance", "data": map[string]any{"proposal_id": id, "proposal_revision": 1, "digest": strings.Repeat("a", 64), "actor": "actor", "scope": map[string]any{"tenant": "t", "namespace": "n", "subject": "s"}, "policy_version": "v2", "expires_at": "0001-01-01T00:00:00Z"}},
+			{"schema": memy.SchemaVersion, "kind": "acceptance", "data": map[string]any{"proposal_id": "p", "proposal_revision": 1, "digest": strings.Repeat("a", 64), "actor": "actor", "purpose": "support", "scope": scope, "policy_version": "v2", "expires_at": "0001-01-01T00:00:00Z"}},
+			{"schema": memy.SchemaVersion, "kind": "acceptance", "data": map[string]any{"proposal_id": id, "proposal_revision": 1, "digest": strings.Repeat("a", 64), "actor": "actor", "purpose": "support", "scope": map[string]any{"tenant": "t", "namespace": "n", "subject": "s"}, "policy_version": "v2", "expires_at": "0001-01-01T00:00:00Z"}},
 		} {
 			if err := schemas["document"].Validate(instance); err == nil {
 				t.Fatalf("schema accepted invalid identity of %d bytes", len(id))
@@ -303,7 +303,7 @@ func testForgetDecisionProjection(t *testing.T, mode memy.ReconcileMode) {
 	)
 	_, getErr := f.engine.Get(t.Context(), f.actor, f.scope, "fact", memy.ReadOptions{})
 	// Assert: history, tombstones, receipts and managed sink contain no basis.
-	if err != nil || purged.State != memy.PurgeComplete || summary.Contains("decision") ||
+	if err != nil || purged.State != memy.PurgeComplete || summary.Contains(f.scope, "decision") ||
 		!errors.Is(getErr, memy.ErrNotFound) {
 		t.Fatalf("purge=%+v err=%v get=%v", purged, err, getErr)
 	}
@@ -411,7 +411,7 @@ func assertDecisionProjectionWrite(
 		fence,
 		"assist",
 		lineage,
-		func(ctx context.Context) error { return summary.Put(ctx, "decision", f.scope, lineage, raw) },
+		func(ctx context.Context) error { return summary.Put(ctx, "decision", fence, lineage, raw) },
 	)
 	if mode == memy.Conflict {
 		if !errors.Is(writeErr, memy.ErrStaleInput) {

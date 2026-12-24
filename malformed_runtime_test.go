@@ -49,7 +49,7 @@ func corruptCanonicalHead(b memy.Bucket, field string) error {
 		return decodeErr
 	}
 	if field == "schema" {
-		document[field] = json.RawMessage(`4`)
+		document[field] = json.RawMessage(`3`)
 	} else {
 		changed, mutationErr := corruptCanonicalData(document["data"], field)
 		if mutationErr != nil {
@@ -195,12 +195,16 @@ func TestMalformedLineageDoesNotBecomeEmptyRecall(t *testing.T) {
 	)
 	if err := index.Stage(
 		context.Background(),
-		f.scope,
+		memy.EpochFence{Scope: f.scope, Epoch: 0},
 		memy.Candidate{RecordID: receipt.RecordID, Revision: receipt.Revision, Score: memy.ScoreOf(1)},
 	); err != nil {
 		t.Fatal(err)
 	}
-	if err := index.Acknowledge(context.Background(), receipt.Visibility); err != nil {
+	if err := index.Acknowledge(
+		context.Background(),
+		memy.EpochFence{Scope: f.scope, Epoch: 0},
+		receipt.Visibility,
+	); err != nil {
 		t.Fatal(err)
 	}
 	corruptionErr := f.config.Store.Update(context.Background(), f.scope, func(b memy.Bucket) error {
@@ -247,7 +251,7 @@ func corruptHeadSchema(b memy.Bucket, id string) error {
 		if data.ID != id {
 			continue
 		}
-		envelope["schema"] = json.RawMessage(`4`)
+		envelope["schema"] = json.RawMessage(`3`)
 		raw, encodeErr := json.Marshal(envelope)
 		if encodeErr != nil {
 			return encodeErr

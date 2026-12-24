@@ -32,9 +32,13 @@ func TestSearchConformance(t *testing.T) {
 				return conformance.SearchFixture[string]{
 					Adapter: adapter,
 					Query:   "all",
-					Seed:    index.Stage,
-					Publish: index.Acknowledge,
-					Fail:    index.Fail,
+					Seed: func(ctx context.Context, scope memy.Scope, candidate memy.Candidate) error {
+						return index.Stage(ctx, memy.EpochFence{Scope: scope, Epoch: 0}, candidate)
+					},
+					Publish: func(ctx context.Context, token memy.VisibilityToken) error {
+						return index.Acknowledge(ctx, memy.EpochFence{Scope: token.Scope, Epoch: 0}, token)
+					},
+					Fail: index.Fail,
 				}
 			})
 		})
@@ -49,13 +53,14 @@ func TestSinkConformance(t *testing.T) {
 				Seed: func(ctx context.Context, _ string, sc memy.Scope, ref memy.RevisionRef) error {
 					if err := index.Stage(
 						ctx,
-						sc,
+						memy.EpochFence{Scope: sc, Epoch: 0},
 						memy.Candidate{RecordID: ref.RecordID, Revision: ref.Revision, Score: memy.ScoreOf(1)},
 					); err != nil {
 						return err
 					}
 					return index.Acknowledge(
 						ctx,
+						memy.EpochFence{Scope: sc, Epoch: 0},
 						memy.VisibilityToken{Scope: sc, RecordID: ref.RecordID, Revision: ref.Revision},
 					)
 				},
@@ -84,10 +89,16 @@ func TestSinkConformance(t *testing.T) {
 			sink := reference.NewProjectionSink("projection")
 			return conformance.SinkFixture{Adapter: sink, Fail: sink.FailPurge,
 				Seed: func(ctx context.Context, handle string, sc memy.Scope, ref memy.RevisionRef) error {
-					return sink.Put(ctx, handle, sc, []memy.RevisionRef{ref}, []byte("private"))
+					return sink.Put(
+						ctx,
+						handle,
+						memy.EpochFence{Scope: sc, Epoch: 0},
+						[]memy.RevisionRef{ref},
+						[]byte("private"),
+					)
 				},
-				Contains: func(_ context.Context, handle string, _ memy.Scope, _ memy.RevisionRef) (bool, error) {
-					return sink.Contains(handle), nil
+				Contains: func(_ context.Context, handle string, sc memy.Scope, _ memy.RevisionRef) (bool, error) {
+					return sink.Contains(sc, handle), nil
 				},
 			}
 		})
@@ -284,13 +295,19 @@ func TestProjectionSinkMultipleLineageReferences(t *testing.T) {
 	sink := reference.NewProjectionSink("multi-lineage")
 	scope := memy.Scope{Tenant: "A", Namespace: "N", Subject: "S"}
 	refs := []memy.RevisionRef{{RecordID: "first", Revision: 1}, {RecordID: "second", Revision: 2}}
-	if err := sink.Put(t.Context(), "derived", scope, refs, []byte("private")); err != nil {
+	if err := sink.Put(
+		t.Context(),
+		"derived",
+		memy.EpochFence{Scope: scope, Epoch: 0},
+		refs,
+		[]byte("private"),
+	); err != nil {
 		t.Fatal(err)
 	}
 	if err := sink.Put(
 		t.Context(),
 		"unrelated",
-		scope,
+		memy.EpochFence{Scope: scope, Epoch: 0},
 		[]memy.RevisionRef{{RecordID: "other", Revision: 1}},
 		[]byte("other"),
 	); err != nil {
@@ -308,8 +325,8 @@ func TestProjectionSinkMultipleLineageReferences(t *testing.T) {
 	ack, err := sink.Purge(t.Context(), batch)
 	replay, replayErr := sink.Purge(t.Context(), batch)
 	// Assert: acknowledgements bind the exact chunk; replay preserves unrelated data.
-	if err != nil || replayErr != nil || ack != replay || ack.Chunk != batch.Chunk || sink.Contains("derived") ||
-		!sink.Contains("unrelated") {
+	if err != nil || replayErr != nil || ack != replay || ack.Chunk != batch.Chunk || sink.Contains(scope, "derived") ||
+		!sink.Contains(scope, "unrelated") {
 		t.Fatalf("ack=%+v replay=%+v err=%v replayErr=%v", ack, replay, err, replayErr)
 	}
 }

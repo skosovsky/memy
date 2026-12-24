@@ -148,12 +148,16 @@ func canonicalSourceCase(t *testing.T, backend, change string) {
 	index := reference.NewIndex[string]("index", nil)
 	if err := index.Stage(
 		context.Background(),
-		f.scope,
+		memy.EpochFence{Scope: f.scope, Epoch: 0},
 		memy.Candidate{RecordID: receipt.RecordID, Revision: receipt.Revision, Score: memy.ScoreOf(1)},
 	); err != nil {
 		t.Fatal(err)
 	}
-	if err := index.Acknowledge(context.Background(), receipt.Visibility); err != nil {
+	if err := index.Acknowledge(
+		context.Background(),
+		memy.EpochFence{Scope: f.scope, Epoch: 0},
+		receipt.Visibility,
+	); err != nil {
 		t.Fatal(err)
 	}
 	changeFixtureSource(t, f, change)
@@ -277,12 +281,16 @@ func TestSourceRevalidatedAfterReadCallbacks(t *testing.T) {
 			index := reference.NewIndex[string]("index", nil)
 			if err := index.Stage(
 				context.Background(),
-				f.scope,
+				memy.EpochFence{Scope: f.scope, Epoch: 0},
 				memy.Candidate{RecordID: "timezone", Revision: 1, Score: memy.ScoreOf(1)},
 			); err != nil {
 				t.Fatal(err)
 			}
-			if err := index.Acknowledge(context.Background(), receipt.Visibility); err != nil {
+			if err := index.Acknowledge(
+				context.Background(),
+				memy.EpochFence{Scope: f.scope, Epoch: 0},
+				receipt.Visibility,
+			); err != nil {
 				t.Fatal(err)
 			}
 			result, err := memy.Recall(

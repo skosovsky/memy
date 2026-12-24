@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/skosovsky/memy"
@@ -36,14 +37,22 @@ func performanceIndex(t testing.TB, own, unrelated int) (*Index[string], memy.Sc
 
 func performancePublish(t testing.TB, idx *Index[string], scope memy.Scope, candidate memy.Candidate) {
 	t.Helper()
-	if err := idx.Stage(context.Background(), scope, candidate); err != nil {
+	if err := idx.Stage(context.Background(), memy.EpochFence{Scope: scope, Epoch: 0}, candidate); err != nil {
 		t.Fatal(err)
 	}
 	if err := idx.Acknowledge(
 		context.Background(),
+		memy.EpochFence{Scope: scope, Epoch: 0},
 		memy.VisibilityToken{Scope: scope, RecordID: candidate.RecordID, Revision: candidate.Revision},
 	); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func performanceScopePurge(scope memy.Scope) memy.PurgeBatch {
+	return memy.PurgeBatch{
+		OperationID: "purge", Scope: scope, Epoch: 1,
+		Selector: memy.Selector{Kind: memy.SelectScope, ID: ""}, Records: nil, Chunk: 1,
 	}
 }
 
@@ -55,7 +64,7 @@ func TestPerformanceIndexBoundedOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = idx.Purge(t.Context(), memy.PurgeBatch{Scope: scope, Selector: memy.Selector{Kind: memy.SelectScope}})
+	_, err = idx.Purge(t.Context(), performanceScopePurge(scope))
 	// Assert: owned storage is bounded and contains no omitted metadata.
 	if err != nil || len(result.Candidates) != 10 || !result.CandidatesTruncated || cap(result.Candidates) > 20 {
 		t.Fatalf(
@@ -95,7 +104,7 @@ func performanceLongResult(t *testing.T) memy.SearchResult {
 	}
 	if _, err = idx.Purge(
 		t.Context(),
-		memy.PurgeBatch{Scope: scope, Selector: memy.Selector{Kind: memy.SelectScope}},
+		performanceScopePurge(scope),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +185,11 @@ func TestPerformanceIndexExactScopeTraversal(t *testing.T) {
 	idx, scope := performanceIndex(t, 10, 100000)
 	other := scope
 	other.Subject = "unrelated"
-	if err := idx.Stage(t.Context(), other, memy.Candidate{RecordID: "pending-other", Revision: 1}); err != nil {
+	if err := idx.Stage(
+		t.Context(),
+		memy.EpochFence{Scope: other, Epoch: 0},
+		memy.Candidate{RecordID: "pending-other", Revision: 1},
+	); err != nil {
 		t.Fatal(err)
 	}
 	if len(idx.visible[scope]) != 10 || len(idx.visible[other]) != 100000 || len(idx.pending[other]) != 1 {
@@ -196,7 +209,14 @@ func TestPerformanceIndexExactScopeTraversal(t *testing.T) {
 	}
 }
 
+// The time of the bubble moves only while Search waits, so its deadline cannot pass
+// before the call on a loaded machine.
 func TestPerformanceIndexPendingPurgeAndCancellation(t *testing.T) {
+	synctest.Test(t, performanceIndexPending)
+}
+
+func performanceIndexPending(t *testing.T) {
+	t.Helper()
 	// Arrange: same revision is pending in one scope, visible in another.
 	scope := memy.Scope{Tenant: "t", Namespace: "n", Subject: "s"}
 	other := scope
@@ -204,7 +224,7 @@ func TestPerformanceIndexPendingPurgeAndCancellation(t *testing.T) {
 	idx := NewIndex[string]("pending", func(q string, c memy.Candidate) bool { return q == "" || q == c.RecordID })
 	candidate := memy.Candidate{RecordID: "record", Revision: 1, Score: memy.ScoreOf(1)}
 	performancePublish(t, idx, other, candidate)
-	if err := idx.Stage(t.Context(), scope, candidate); err != nil {
+	if err := idx.Stage(t.Context(), memy.EpochFence{Scope: scope, Epoch: 0}, candidate); err != nil {
 		t.Fatal(err)
 	}
 	token := memy.VisibilityToken{Scope: scope, RecordID: candidate.RecordID, Revision: 1}
@@ -213,9 +233,9 @@ func TestPerformanceIndexPendingPurgeAndCancellation(t *testing.T) {
 	zero, zeroErr := idx.Search(t.Context(), scope, "no-match", memy.SearchOptions{MaxCandidates: 1})
 	_, purgeErr := idx.Purge(
 		t.Context(),
-		memy.PurgeBatch{Scope: scope, Selector: memy.Selector{Kind: memy.SelectScope}},
+		performanceScopePurge(scope),
 	)
-	ackErr := idx.Acknowledge(t.Context(), token)
+	ackErr := idx.Acknowledge(t.Context(), memy.EpochFence{Scope: scope, Epoch: 0}, token)
 	preserved, preservedErr := idx.Search(t.Context(), other, "", memy.SearchOptions{MaxCandidates: 1})
 	deadline, cancel := context.WithTimeout(t.Context(), time.Millisecond)
 	defer cancel()
@@ -232,7 +252,7 @@ func TestPerformanceIndexPendingPurgeAndCancellation(t *testing.T) {
 		zero.Coverage[0].Status != coverageEventual {
 		t.Fatalf("zero=%+v err=%v", zero, zeroErr)
 	}
-	if purgeErr != nil || !errors.Is(ackErr, memy.ErrNotFound) || preservedErr != nil ||
+	if purgeErr != nil || !errors.Is(ackErr, memy.ErrStaleInput) || preservedErr != nil ||
 		len(preserved.Candidates) != 1 ||
 		len(idx.pending) != 0 ||
 		len(idx.visible) != 1 {
@@ -291,7 +311,7 @@ func TestPerformanceCompositeDetachedTruncation(t *testing.T) {
 	for _, idx := range []*Index[string]{a, b} {
 		if _, purgeErr := idx.Purge(
 			t.Context(),
-			memy.PurgeBatch{Scope: scope, Selector: memy.Selector{Kind: memy.SelectScope}},
+			performanceScopePurge(scope),
 		); purgeErr != nil {
 			t.Fatal(purgeErr)
 		}
@@ -352,7 +372,7 @@ func TestPerformanceIndexBlockedVisibilityNotifications(t *testing.T) {
 			scope := memy.Scope{Tenant: "t", Namespace: "n", Subject: "s"}
 			idx := NewIndex[string]("notification", nil)
 			value := memy.Candidate{RecordID: "record", Revision: 1, Score: memy.ScoreOf(1)}
-			if err := idx.Stage(t.Context(), scope, value); err != nil {
+			if err := idx.Stage(t.Context(), memy.EpochFence{Scope: scope, Epoch: 0}, value); err != nil {
 				t.Fatal(err)
 			}
 			token := memy.VisibilityToken{Scope: scope, RecordID: value.RecordID, Revision: value.Revision}
@@ -371,17 +391,24 @@ func TestPerformanceIndexBlockedVisibilityNotifications(t *testing.T) {
 			if scenario == "purge then failure" {
 				if _, err := idx.Purge(
 					t.Context(),
-					memy.PurgeBatch{Scope: scope, Selector: memy.Selector{Kind: memy.SelectScope}},
+					performanceScopePurge(scope),
 				); err != nil {
 					t.Fatal(err)
 				}
 				performanceAwaitBlocked(t, ctx)
-				if err := idx.Acknowledge(t.Context(), token); !errors.Is(err, memy.ErrNotFound) {
+				if err := idx.Acknowledge(
+					t.Context(),
+					memy.EpochFence{Scope: scope, Epoch: 0},
+					token,
+				); !errors.Is(
+					err,
+					memy.ErrStaleInput,
+				) {
 					t.Fatalf("delayed ack: %v", err)
 				}
 			}
 			if scenario == "acknowledge" {
-				if err := idx.Acknowledge(t.Context(), token); err != nil {
+				if err := idx.Acknowledge(t.Context(), memy.EpochFence{Scope: scope, Epoch: 0}, token); err != nil {
 					t.Fatal(err)
 				}
 			} else {

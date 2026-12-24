@@ -32,7 +32,7 @@ is introduced.
 | D21 | Preserve | Sweep continues an existing active purge under its original purge ID before enumeration. The sweep pass has a separate operation identity and exact scope authorization. |
 | D22 | Preserve with cost | Receipts, tombstones, generations and fence files retain lifetime identity/idempotency history. Hosts budget this metadata; no timer deletes live locks or retired identities. |
 | D23 | Preserve | CanonicalComplete reports canonical deletion; PurgeComplete additionally requires sink acknowledgement. RevocationCommitted still requires cleanup continuation. |
-| D24 | Change | Empty-file bootstrap is separate from existing schema3 validation. Missing tables/row/secret or incompatible column/PK layout reject with ErrSchema; secondary indexes can be rebuilt. |
+| D24 | Change | Empty-file bootstrap is separate from existing schema 4 validation. Missing tables/row/secret or incompatible column/PK layout reject with ErrSchema; secondary indexes can be rebuilt. |
 | D25 | Preserve | SQLite busy timeout 25ms and lock retry ceiling 5s remain explicit context-aware reference policy. Scoped fence waiting is separately cancellable; no memory fallback. |
 | D26 | Define minimum | Repeated Close is supported; subsequent operations return ErrClosed without callback entry. Hosts drain accepted work; the common contract does not force cancellation or identical barriers. |
 | D27 | Preserve | Memory serializes scoped callbacks as a reference tradeoff. Independent scopes remain independent; parallel-reader optimization requires workload evidence. |

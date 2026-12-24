@@ -55,12 +55,12 @@ func staged(
 		func(ctx context.Context) error {
 			if err := index.Stage(
 				ctx,
-				f.scope,
+				fence,
 				memy.Candidate{RecordID: receipt.RecordID, Revision: receipt.Revision, Score: memy.ScoreOf(1)},
 			); err != nil {
 				return err
 			}
-			return summary.Put(ctx, "summary-1", f.scope, lineage, []byte("secret preference"))
+			return summary.Put(ctx, "summary-1", fence, lineage, []byte("secret preference"))
 		},
 	)
 	if operationErr != nil {
@@ -72,7 +72,7 @@ func staged(
 func TestCanonicalCommitAndSearchVisibility(t *testing.T) {
 	// Arrange: canonical commit exists, index has not acknowledged it.
 	f, index, summary := withSinks(t)
-	receipt, _ := staged(t, f, index, summary)
+	receipt, fence := staged(t, f, index, summary)
 	options := memy.RecallOptions{
 		Read:   memy.ReadOptions{Purpose: "assist"},
 		Search: memy.SearchOptions{MaxCandidates: memy.MaxSearchCandidates, Minimum: &receipt.Visibility},
@@ -92,7 +92,7 @@ func TestCanonicalCommitAndSearchVisibility(t *testing.T) {
 		options,
 	)
 	cancel()
-	if err := index.Acknowledge(context.Background(), receipt.Visibility); err != nil {
+	if err := index.Acknowledge(context.Background(), fence, receipt.Visibility); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
@@ -169,7 +169,7 @@ func TestForgetPartialPurgeRetryAndLateJobs(t *testing.T) {
 	// Arrange.
 	f, index, summary := withSinks(t)
 	receipt, fence := staged(t, f, index, summary)
-	if err := index.Acknowledge(context.Background(), receipt.Visibility); err != nil {
+	if err := index.Acknowledge(context.Background(), fence, receipt.Visibility); err != nil {
 		t.Fatal(err)
 	}
 	summary.FailPurge(errors.New("summary unavailable"))
@@ -201,21 +201,22 @@ func TestForgetPartialPurgeRetryAndLateJobs(t *testing.T) {
 		"assist",
 		[]memy.RevisionRef{{RecordID: "timezone", Revision: 1}},
 		func(ctx context.Context) error {
-			return index.Stage(ctx, f.scope, memy.Candidate{RecordID: "timezone", Revision: 1})
+			return index.Stage(ctx, fence, memy.Candidate{RecordID: "timezone", Revision: 1})
 		},
 	)
 	summary.FailPurge(nil)
 	complete, completeErr := fullForget(context.Background(), f.engine, f.actor, f.scope, "assist", request)
 	repeated, repeatErr := fullForget(context.Background(), f.engine, f.actor, f.scope, "assist", request)
 	// A privileged stale index restoration still cannot expose canonical payload.
+	restored := memy.EpochFence{Scope: f.scope, Epoch: complete.Batch.Epoch}
 	if err := index.Stage(
 		context.Background(),
-		f.scope,
+		restored,
 		memy.Candidate{RecordID: "timezone", Revision: 1},
 	); err != nil {
 		t.Fatal(err)
 	}
-	if err := index.Acknowledge(context.Background(), receipt.Visibility); err != nil {
+	if err := index.Acknowledge(context.Background(), restored, receipt.Visibility); err != nil {
 		t.Fatal(err)
 	}
 	recalled, recallErr := memy.Recall(
@@ -238,7 +239,7 @@ func TestForgetPartialPurgeRetryAndLateJobs(t *testing.T) {
 	}
 	if completeErr != nil || repeatErr != nil || complete.State != memy.PurgeComplete ||
 		repeated.Batch.Epoch != complete.Batch.Epoch ||
-		summary.Contains("summary-1") {
+		summary.Contains(f.scope, "summary-1") {
 		t.Fatalf("complete=%+v err=%v repeated=%v", complete, completeErr, repeatErr)
 	}
 	if recallErr != nil || len(recalled.Records) != 0 {

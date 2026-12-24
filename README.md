@@ -5,17 +5,20 @@ conditional canonical commit → scoped recall → durable revoke и managed pur
 
 Payload, source reference, extraction input, query, projection output и
 authenticated authority — типы потребителя. Core содержит небольшие envelopes,
-ports и lifecycle; работает без сети, API keys и соседних ai-libs.
+ports и lifecycle; работает без сети, API keys и соседних библиотек.
 Знание остаётся данными. Запись о разрешении платежа не выдаёт разрешение tool,
 а запись о процедуре не меняет исполняемый prompt.
 
 ## Запуск
 
-Toolchain: Go 1.27.1. SQLite adapter требует CGO и C compiler; root package и
-in-memory adapter используют только standard library. Driver pinned:
-`github.com/mattn/go-sqlite3 v1.14.52`.
+Используйте Go 1.27.5. Для `store/sqlite`, `cmd/memy-migrate` и примеров, кроме
+`domain`, `history` и `retrieval`, нужны CGO и компилятор C. Ядро и адаптер в памяти
+работают без CGO. Версия драйвера `github.com/mattn/go-sqlite3 v1.14.55`.
+
+Для проверок и выпуска нужен Python 3.9 или новее. Соберите инструменты той же версией Go, которой собираете проект, и добавьте каталог установки в PATH.
 
 ```sh
+go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
 make lint
 make test
@@ -23,10 +26,7 @@ make test-integration
 make test-e2e
 ```
 
-`make test` выполняет свежий race-прогон обычных тестов всех найденных модулей.
-Integration и e2e запускаются отдельными целями с соответствующими build tags
-и префиксами тестов; их timeout — 30 минут. Unit-тесты используют стандартный
-timeout Go. Инструменты берутся из PATH; версии закреплены в CI.
+Команда `make test` запускает обычные тесты с race. Цели `test-integration`, `test-e2e` и `test-live` выбирают тесты по тегу сборки и префиксу имени. Для каждого пакета действует таймаут 45 минут. Внешние сценарии запускайте только в разрешённой тестовой среде.
 `make fix` запускает go fix, форматирование и автоматические lint fixes.
 Все команды используют GOWORK=off. См. [verification](docs/verification.md).
 
@@ -45,6 +45,15 @@ extraction, acceptance одного proposal, commit, corrected revision, close/
 canonical read в новой сессии, search visibility, typed projection и forget
 со сбоем одного sink и восстановлением через bounded Sweep. Данные и файл удаляются после примера.
 Никаких credentials не нужно.
+
+`go run ./examples/domain` показывает версии предметных типов, импорт со сменой
+единиц и две политики исправления. SQLite и сеть не нужны. См. [описание](examples/domain/README.md).
+
+Эти примеры работают без сети и моделей:
+
+- [examples/extraction](examples/extraction/README.md) — извлечение только из новых событий;
+- [examples/history](examples/history/README.md) — дата действия, дата записи и история исправлений;
+- [examples/curation](examples/curation/README.md) — закрепление фактов и проверка сводки.
 
 `go run ./examples/retrieval` запускает отдельный offline пример: два backend
 с разными ranks и масштабами scores, RRF, stale candidate, partial failure и
@@ -70,6 +79,8 @@ type AuthenticatedUser struct { ID string }
 Рабочая сборка находится в [examples/lifecycle](examples/lifecycle/main.go).
 Все host ports задаются явно через `memy.Config`: transactional store, authority,
 source validation, clock, retention и versioned payload/reference codecs.
+Короткая сборка всех портов есть в [example_test.go](example_test.go), полный пример
+с типами сотрудника и заявки — в [examples/domain](examples/domain/README.md).
 Опциональный список `Sinks` определяет managed deletion boundary. Опциональный `Reintroduction` разрешает
 host-controlled повторный ввод после scope/source tombstone; по умолчанию
 tombstones сохраняются бессрочно. Retired record IDs не переиспользуются.
@@ -78,6 +89,16 @@ tombstones сохраняются бессрочно. Retired record IDs не п
 index с manual acknowledgement, summary/cache sink, typed extractor/merge/
 projection scripts, RRF composition и JSON packing. Это reference adapters,
 не vendor integrations.
+
+Смысл данных задаёт приложение. Эти решения библиотека за него не принимает:
+
+| Где | Что решить | Если ошибиться |
+|---|---|---|
+| `Codec` | Дать каждому смыслу payload и ссылки собственную `Version`. Менять её при смене единиц или значения поля | У штатного `JSONCodec` одна версия `json/v2` на все типы. 15 минут прочитаются как 15 часов без ошибки |
+| `Resolver` | Сопоставить бизнес-ключ с текущими записями и выбрать политику исправления | Ядро не ищет дубликаты и не выбирает более новое утверждение само |
+| `CommitTarget` | Прежний `RecordID` с `Expected` или новый ID с `Expected: 0` | История живёт и отзывается целиком по `RecordID`. Исправление под прежним ID исчезнет вместе с источником первой ревизии |
+| `Reconciliation.Related` | Указать точные ревизии, которые заменяет или оспаривает решение | Для `Append`, `Supersede` и `Conflict` это не зависимость: отзыв ревизии из `Related` не удаляет новую запись. Только `Duplicate` добавляет `Related` в `Lineage` |
+| `Suggestion.Lineage` | Указать ревизии, из которых получен факт | Без неё производный факт переживёт отзыв исходного. Одну и ту же ревизию нельзя одновременно заменить и взять во входы: `Commit` вернёт `ErrStaleInput` для нового `RecordID` и `ErrInvalid` для прежнего |
 
 ## Retrieval и бюджет выдачи
 
@@ -101,6 +122,7 @@ backend identity, native rank и optional native score. `Score{}` означае
 rank, удаляет дубликаты внутри backend и сохраняет каждый независимый сигнал.
 Отсутствующий native score не выводится из ranking score. Native ranks сохраняются,
 RRF использует отдельные ordinal positions. Порядок backend не влияет на fusion; ties разрешаются по ID и revision.
+Таблица расчёта и решения о диагностике и поиске по связям — в [examples/retrieval](examples/retrieval/README.md).
 Каждый child возвращает одну coverage identity, совпадающую с его именем;
 nested composites этот reference adapter не поддерживает. `AllowDegraded`
 разрешает partial failure, но не ослабляет minimum visibility. Если все backend
@@ -124,6 +146,10 @@ receipt, исключённый из JSON через `json:"-"`; transport envel
 или metadata-only body не помещается, результат — `ErrBudget`. Host policy
 может использовать estimated units; `Exact=false` не обещает точный размер
 байтов или model-specific tokens. Tokenizer и модель стоимости принадлежат host.
+
+Готовые адаптеры для ragy и contexty лежат в отдельном модуле
+`integration/consumer`. Пакеты подключаются независимо, ядро их не импортирует.
+См. [README модуля](integration/consumer/README.md).
 
 ## Гарантии
 
@@ -151,7 +177,7 @@ receipt, исключённый из JSON через `json:"-"`; transport envel
 ## Границы
 
 Host отвечает за authentication, provisioning, scheduler, backup restore и
-deployment. Field-restricted profiles в v3 отклоняются как unsupported;
+deployment. Field-restricted profiles в v4 отклоняются как unsupported;
 потребитель может разделить запись. Это предотвращает использование private
 поля при создании публичного summary.
 
@@ -178,7 +204,7 @@ Store использует `Scan` вместо `List`. `View` даёт consisten
 `FencedView` исключает изменения в точном scope до завершения callback.
 SQLite fencing работает между процессами на поддерживаемых локальных Unix
 файловых системах; directory `.memy-fences` сохраняется, пока база используется.
-Текущий persisted формат — schema 3; переход описан в [migration](docs/migration.md).
+Текущий persisted формат — schema 4; переход описан в [migration](docs/migration.md).
 
 Ошибки, ownership и поддерживаемые платформы — в
 [API recovery guide](docs/api-recovery.md).
@@ -205,23 +231,14 @@ SHA256 `b39c2bda626b751dfbd035669d6e67852d8e25898ce547819e2ed82c5e9880e1`) по�
 ## Установка и релиз
 
 ```sh
-go get github.com/skosovsky/memy@v0.3.1
+go get github.com/skosovsky/memy@v0.5.0
 ```
 
-Для проверки и публикации committed source:
+Переход с v0.4.2 требует правок кода и переноса данных. Порядок описан в [NOTICE v0.5.0](docs/releases/v0.5.0/NOTICE.md).
 
-```sh
-make lint
-make test
-make test-integration
-make test-e2e
-make release-patch
-# Для несовместимого изменения API до v1:
-make release-break
-```
+Перед выпуском выполните [полную проверку](docs/release/runbook.md) на чистой `main`. Сохраните SHA до запуска проверок. Для несовместимого изменения до v1 используйте `make release RELEASE_SOURCE="${source_sha:?}"`, для исправления — `make release-patch RELEASE_SOURCE="${source_sha:?}"`.
 
-Release выполняет lint, unit, integration и e2e в отдельном checkout выбранного
-source. После подтверждения один atomic push публикует source в main и candidate
+Скрипт повторит полную проверку в отдельном checkout кандидата. После подтверждения один atomic push публикует source в main и candidate
 в теги всех модулей. Пользовательский checkout остаётся неизменным.
 См. [release runbook](docs/release/runbook.md) и [verification](docs/verification.md).
 
@@ -231,8 +248,14 @@ source. После подтверждения один atomic push публик�
 при `RecallProjected`; обычный `Project` оставляет его nil. Evidence включается в
 точный JSON budget. См. [контракт и host ownership](docs/managed-projections.md).
 
+Чтобы сохранить полный результат, используйте пакет `envelope`. `PrepareJSON`
+возвращает точные байты и все ревизии, включая пропущенные по бюджету.
+`ValidateJSON` перед выдачей сверяет сохранённый список с содержимым копии.
+Отзыв любой из этих ревизий сразу закрывает копию, очистка затем удаляет её.
+Передавайте в пакет выдачу без изменений: согласованную правку он не обнаружит.
+
 `go run ./examples/managed-projections` демонстрирует два отдельных durable store,
-явный host acceptance, checkpoint reopen, pending cleanup и retry. Checkpoints
+явный host acceptance, checkpoint reopen, отзыв пропущенной записи, pending cleanup и retry. Checkpoints
 обслуживаются только через повторную canonical lineage validation. Пример не
 предоставляет универсальный production storage backend.
 
@@ -241,4 +264,4 @@ published baseline — через `make test-e2e`. Peers закреплены в
 core не получает их импортов. Все три обнаруженных модуля публикуются.
 
 Проверки используют временные artifacts и изолированный module cache.
-Published baseline — v0.3.1; `MEMY_REF` выбирает другую точную версию.
+Published baseline — v0.4.2; `MEMY_REF` выбирает другую точную версию.

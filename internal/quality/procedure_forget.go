@@ -23,18 +23,24 @@ func (f *procedureFixture) forget(ctx context.Context, r *ScenarioReport) error 
 		func(ctx context.Context) error {
 			if stageErr := f.index.Stage(
 				ctx,
-				f.scope,
+				fence,
 				memy.Candidate{RecordID: ref.RecordID, Revision: ref.Revision, Score: memy.ScoreOf(1), Signals: nil},
 			); stageErr != nil {
 				return stageErr
 			}
-			return f.sink.Put(ctx, "synthetic-context", f.scope, []memy.RevisionRef{ref}, []byte("synthetic context"))
+			if putErr := f.sink.Put(
+				ctx,
+				"synthetic-context",
+				fence,
+				[]memy.RevisionRef{ref},
+				[]byte("synthetic context"),
+			); putErr != nil {
+				return putErr
+			}
+			return f.index.Acknowledge(ctx, fence, f.receipts[procedureRelevantA].Visibility)
 		},
 	)
 	if err != nil {
-		return err
-	}
-	if err = f.index.Acknowledge(ctx, f.receipts[procedureRelevantA].Visibility); err != nil {
 		return err
 	}
 	f.sink.FailPurge(memy.ErrUnavailable)
@@ -51,7 +57,7 @@ func (f *procedureFixture) forget(ctx context.Context, r *ScenarioReport) error 
 	if err != nil {
 		return err
 	}
-	pendingOK := pending.State == memy.PurgePending && f.sink.Contains("synthetic-context")
+	pendingOK := pending.State == memy.PurgePending && f.sink.Contains(f.scope, "synthetic-context")
 	staleSearch := procedureSearch{
 		"procedure-stale/v1",
 		f.scope,
@@ -78,7 +84,7 @@ func (f *procedureFixture) forget(ctx context.Context, r *ScenarioReport) error 
 	}
 	retryOK := done.State == memy.PurgeComplete && done.Batch.OperationID == pending.Batch.OperationID &&
 		done.Batch.Epoch == pending.Batch.Epoch &&
-		!f.sink.Contains("synthetic-context")
+		!f.sink.Contains(f.scope, "synthetic-context")
 	indexed, err := f.recall(
 		ctx,
 		f.index,

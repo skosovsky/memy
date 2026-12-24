@@ -111,8 +111,8 @@ func TestRecallRechecksRetentionAfterRanking(t *testing.T) {
 	// Arrange: a trusted callback can overlap a policy change.
 	f, index, summary := withSinks(t)
 	f, policy := installChangingRetention(t, f)
-	receipt, _ := staged(t, f, index, summary)
-	if err := index.Acknowledge(context.Background(), receipt.Visibility); err != nil {
+	receipt, fence := staged(t, f, index, summary)
+	if err := index.Acknowledge(context.Background(), fence, receipt.Visibility); err != nil {
 		t.Fatal(err)
 	}
 	ranker := rankerFunc[preference, sourceRef](

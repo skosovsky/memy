@@ -3,12 +3,12 @@ package host
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"path/filepath"
 	"time"
 
 	"github.com/skosovsky/memy"
+	"github.com/skosovsky/memy/envelope"
 	"github.com/skosovsky/memy/examples/managed-projections/checkpoint"
 	"github.com/skosovsky/memy/reference"
 	"github.com/skosovsky/memy/store/sqlite"
@@ -17,6 +17,12 @@ import (
 const Purpose = "assist"
 const purgeBytes = 64 << 20
 const purgeLimit = 256
+
+// MaxBodyBytes is this host's trusted limit for one stored body.
+const MaxBodyBytes = 1 << 20
+
+// Result is the complete projected recall that this host stores.
+type Result = memy.ProjectedRecallResult[string, string]
 
 // Query is a consumer-owned structured query, not a core text requirement.
 type Query struct{ Refs []memy.RevisionRef }
@@ -178,14 +184,24 @@ func (Search) Search(
 }
 
 // Prepare captures a pre-projection fence and a detached canonical result.
+// A positive limit packs the whole JSON body and lists the omitted revisions.
 func (s *Session) Prepare(
 	ctx context.Context,
 	scope memy.Scope,
 	refs []memy.RevisionRef,
-) (memy.EpochFence, memy.ProjectedRecallResult[string, string], error) {
+	limit uint64,
+) (memy.EpochFence, Result, error) {
 	fence, err := s.Engine.Fence(ctx, "reader", scope, Purpose)
 	if err != nil {
-		return fence, memy.ProjectedRecallResult[string, string]{}, err
+		return fence, Result{}, err
+	}
+	var budget *memy.ProjectionBudget[string, string]
+	if limit > 0 {
+		budget = &memy.ProjectionBudget[string, string]{
+			Max:    limit,
+			Codec:  memy.JSONCodec[string]{},
+			Policy: reference.JSONPacking[string, string]{RejectOversized: false},
+		}
 	}
 	result, err := memy.RecallProjected(
 		ctx,
@@ -210,40 +226,38 @@ func (s *Session) Prepare(
 			PolicyVersion: "host-projection",
 			Apply:         func(ctx context.Context, r memy.Record[string, string]) (string, error) { return r.Payload, ctx.Err() },
 		},
-		nil,
+		budget,
 	)
 	return fence, result, err
 }
 
-// Persist materializes the complete envelope and all lineage within a synchronous gate.
-func (s *Session) Persist(
-	ctx context.Context,
-	fence memy.EpochFence,
-	handle string,
-	result memy.ProjectedRecallResult[string, string],
-) (string, error) {
-	refs := make([]memy.RevisionRef, 0, len(result.Projections))
-	for _, p := range result.Projections {
-		if p.Scope != fence.Scope {
-			return "", memy.ErrInvalid
-		}
-		refs = append(refs, memy.RevisionRef{RecordID: p.RecordID, Revision: p.Revision})
-	}
-	raw, err := json.Marshal(result)
+// Persist stores the exact JSON body and every selected or omitted revision within a synchronous gate.
+func (s *Session) Persist(ctx context.Context, fence memy.EpochFence, handle string, result Result) (string, error) {
+	body, err := envelope.PrepareJSON(fence.Scope, result, MaxBodyBytes)
 	if err != nil {
 		return "", err
 	}
 	var key string
-	err = s.Engine.WithDerivedWrite(ctx, "reader", fence, Purpose, refs, func(ctx context.Context) error {
+	err = s.Engine.WithDerivedWrite(ctx, "reader", fence, Purpose, body.Lineage, func(ctx context.Context) error {
 		var writeErr error
 		key, writeErr = s.Checkpoints.Put(
 			ctx,
 			fence,
-			checkpoint.Artifact{Scope: fence.Scope, Handle: handle, Lineage: refs, Data: raw},
+			checkpoint.Artifact{Scope: fence.Scope, Handle: handle, Lineage: body.Lineage, Data: body.Data},
 		)
 		return writeErr
 	})
 	return key, err
+}
+
+// Decode is the only representation this host accepts for its own checkpoints.
+func Decode(scope memy.Scope, lineage []memy.RevisionRef, data []byte) (Result, error) {
+	return envelope.ValidateJSON[string, string](scope, lineage, data, MaxBodyBytes)
+}
+
+// Read delivers a checkpoint after its body, lineage and canonical state agree.
+func (s *Session) Read(ctx context.Context, scope memy.Scope, key string) (checkpoint.Delivery[Result], error) {
+	return checkpoint.ReadValidated(ctx, s.Checkpoints, s.Engine, "reader", scope, Purpose, key, Decode)
 }
 
 // Forget resumes the same durable operation until each bounded canonical page is covered.

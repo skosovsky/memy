@@ -36,6 +36,11 @@ func commandContext(
 	if name == "go" && os.Getenv("GO") != "" {
 		name = os.Getenv("GO")
 	}
+	if name == "git" {
+		args = append(
+			[]string{"-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "-c", "push.gpgSign=false"},
+			args...)
+	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	isolateProcess(cmd)
 	cmd.WaitDelay = time.Second

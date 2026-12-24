@@ -11,10 +11,12 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"unicode/utf8"
 
 	_ "github.com/mattn/go-sqlite3" // Registers the optional example driver.
 
 	"github.com/skosovsky/memy"
+	"github.com/skosovsky/memy/internal/purgebatch"
 )
 
 // Artifact holds exact lineage and host representation; it is not authority.
@@ -35,7 +37,7 @@ type Store struct {
 
 // Open enables transactional lineage, epoch fences and durable purge.
 func Open(ctx context.Context, path, name string) (*Store, error) {
-	if path == "" || path == ":memory:" || name == "" {
+	if path == "" || path == ":memory:" || !purgebatch.ValidID(name) {
 		return nil, memy.ErrInvalid
 	}
 	absolute, err := filepath.Abs(path)
@@ -76,7 +78,8 @@ func (s *Store) FailPurge(err error) { s.mu.Lock(); defer s.mu.Unlock(); s.failu
 
 // Key structurally binds a handle to its scope and all exact inputs.
 func Key(a Artifact) (string, error) {
-	if a.Scope.Validate() != nil || a.Handle == "" || len(a.Lineage) == 0 || len(a.Lineage) > memy.MaxSearchCandidates {
+	if a.Scope.Validate() != nil || a.Handle == "" || !utf8.ValidString(a.Handle) ||
+		len(a.Lineage) == 0 || len(a.Lineage) > memy.MaxSearchCandidates {
 		return "", memy.ErrInvalid
 	}
 	refs := slices.Clone(a.Lineage)
@@ -108,6 +111,12 @@ func Key(a Artifact) (string, error) {
 	return string(raw), err
 }
 
+// invalidEpoch selects artifacts whose write epoch Put cannot have stored. The
+// scope epoch only grows and is never below the epoch of an artifact.
+const invalidEpoch = `(typeof(artifacts.epoch)<>'integer' OR artifacts.epoch<0 OR NOT EXISTS (
+ SELECT 1 FROM epochs WHERE epochs.scope=artifacts.scope AND typeof(epochs.epoch)='integer'
+ AND epochs.epoch>=artifacts.epoch))`
+
 // Put commits data and reverse lineage together. Invoke only in WithDerivedWrite.
 // The sink epoch rejects stale remote retries even after a canonical gate returns.
 func (s *Store) Put(ctx context.Context, fence memy.EpochFence, a Artifact) (string, error) {
@@ -131,12 +140,7 @@ func (s *Store) Put(ctx context.Context, fence memy.EpochFence, a Artifact) (str
 	if fence.Epoch < epoch {
 		return "", memy.ErrStaleInput
 	}
-	if _, err = tx.ExecContext(
-		ctx,
-		"INSERT INTO epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=MAX(epoch,excluded.epoch)",
-		a.Scope.Key(),
-		fence.Epoch,
-	); err != nil {
+	if err = raise(ctx, tx, a.Scope, fence.Epoch); err != nil {
 		return "", err
 	}
 	// Identical retry is allowed; conflicting content under one exact handle is not.
@@ -146,6 +150,19 @@ func (s *Store) Put(ctx context.Context, fence memy.EpochFence, a Artifact) (str
 	if err == nil {
 		if !bytes.Equal(existing, a.Data) {
 			return "", memy.ErrConflict
+		}
+		if _, err = tx.ExecContext(
+			ctx,
+			"UPDATE artifacts SET handle=?,epoch=? WHERE scope=? AND key=?",
+			a.Handle,
+			fence.Epoch,
+			a.Scope.Key(),
+			key,
+		); err != nil {
+			return "", err
+		}
+		if err = link(ctx, tx, key, a); err != nil {
+			return "", err
 		}
 		return key, tx.Commit()
 	}
@@ -163,8 +180,37 @@ func (s *Store) Put(ctx context.Context, fence memy.EpochFence, a Artifact) (str
 	); err != nil {
 		return "", err
 	}
+	if err = link(ctx, tx, key, a); err != nil {
+		return "", err
+	}
+	return key, tx.Commit()
+}
+
+// raise moves the scope to a later write epoch. Copies with an epoch that Put
+// cannot have stored are deleted first: later they could pass for current ones.
+func raise(ctx context.Context, tx *sql.Tx, scope memy.Scope, epoch memy.Version) error {
+	if _, err := tx.ExecContext(
+		ctx, "DELETE FROM artifacts WHERE scope=? AND "+invalidEpoch, scope.Key()); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(
+		ctx,
+		"INSERT INTO epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=MAX(epoch,excluded.epoch)",
+		scope.Key(),
+		epoch,
+	)
+	return err
+}
+
+// link replaces the reverse links that let a purge find the copy. A successful
+// Put promises that they are complete, whatever was in the file before.
+func link(ctx context.Context, tx *sql.Tx, key string, a Artifact) error {
+	if _, err := tx.ExecContext(
+		ctx, "DELETE FROM lineage WHERE scope=? AND key=?", a.Scope.Key(), key); err != nil {
+		return err
+	}
 	for _, ref := range a.Lineage {
-		if _, err = tx.ExecContext(
+		if _, err := tx.ExecContext(
 			ctx,
 			"INSERT INTO lineage(scope,key,record,revision) VALUES(?,?,?,?)",
 			a.Scope.Key(),
@@ -172,10 +218,10 @@ func (s *Store) Put(ctx context.Context, fence memy.EpochFence, a Artifact) (str
 			ref.RecordID,
 			ref.Revision,
 		); err != nil {
-			return "", err
+			return err
 		}
 	}
-	return key, tx.Commit()
+	return nil
 }
 
 // Load is privileged host storage access. Validate lineage before delivery.
@@ -189,16 +235,21 @@ func (s *Store) Load(ctx context.Context, scope memy.Scope, key string) (Artifac
 	}
 	defer func() { _ = tx.Rollback() }()
 	a := Artifact{Scope: scope, Handle: "", Lineage: nil, Data: nil}
-	if err = tx.QueryRowContext(ctx, "SELECT handle,data FROM artifacts WHERE scope=? AND key=?", scope.Key(), key).
-		Scan(&a.Handle, &a.Data); err != nil {
+	// Require a valid write epoch before returning any bytes from this file.
+	const readVersioned = "SELECT handle,data,NOT " + invalidEpoch + " FROM artifacts WHERE scope=? AND key=?"
+	var versioned bool
+	if err = tx.QueryRowContext(ctx, readVersioned, scope.Key(), key).Scan(&a.Handle, &a.Data, &versioned); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Artifact{}, memy.ErrNotFound
 		}
 		return Artifact{}, err
 	}
+	if !versioned {
+		return Artifact{}, memy.ErrSchema
+	}
 	rows, err := tx.QueryContext(
 		ctx,
-		"SELECT record,revision FROM lineage WHERE scope=? AND key=? ORDER BY record,revision",
+		"SELECT record,revision,typeof(record)='text' FROM lineage WHERE scope=? AND key=? ORDER BY record,revision",
 		scope.Key(),
 		key,
 	)
@@ -208,8 +259,16 @@ func (s *Store) Load(ctx context.Context, scope memy.Scope, key string) (Artifac
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var ref memy.RevisionRef
-		if err = rows.Scan(&ref.RecordID, &ref.Revision); err != nil {
-			return Artifact{}, err
+		var searchable bool
+		if err = rows.Scan(&ref.RecordID, &ref.Revision, &searchable); err != nil {
+			if canceled := ctx.Err(); canceled != nil {
+				return Artifact{}, canceled
+			}
+			// The row was read, so its value and not the storage is at fault.
+			return Artifact{}, errors.Join(memy.ErrSchema, err)
+		}
+		if !searchable { // a purge compares text and would miss this link
+			return Artifact{}, memy.ErrSchema
 		}
 		a.Lineage = append(a.Lineage, ref)
 	}
@@ -244,28 +303,25 @@ func (s *Store) Purge(ctx context.Context, batch memy.PurgeBatch) (memy.PurgeAck
 	if failure != nil {
 		return memy.PurgeAck{}, failure
 	}
-	if batch.Scope.Validate() != nil || batch.Epoch == 0 || batch.Epoch > memy.MaxVersion || batch.OperationID == "" {
-		return memy.PurgeAck{}, memy.ErrInvalid
+	if err := purgebatch.Validate(batch); err != nil {
+		return memy.PurgeAck{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return memy.PurgeAck{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err = tx.ExecContext(
-		ctx,
-		"INSERT INTO epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=MAX(epoch,excluded.epoch)",
-		batch.Scope.Key(),
-		batch.Epoch,
-	); err != nil {
+	if err = raise(ctx, tx, batch.Scope, batch.Epoch); err != nil {
 		return memy.PurgeAck{}, err
 	}
 	switch batch.Selector.Kind {
 	case memy.SelectScope, memy.SelectSubject:
-		if batch.Selector.Kind == memy.SelectSubject && batch.Selector.ID != batch.Scope.Subject {
-			return memy.PurgeAck{}, memy.ErrInvalid
-		}
-		_, err = tx.ExecContext(ctx, "DELETE FROM artifacts WHERE scope=? AND epoch<?", batch.Scope.Key(), batch.Epoch)
+		_, err = tx.ExecContext(
+			ctx,
+			"DELETE FROM artifacts WHERE scope=? AND epoch<?",
+			batch.Scope.Key(),
+			batch.Epoch,
+		)
 	case memy.SelectRecord, memy.SelectSource:
 		for _, id := range batch.Records {
 			if _, err = tx.ExecContext(
@@ -279,8 +335,6 @@ func (s *Store) Purge(ctx context.Context, batch memy.PurgeBatch) (memy.PurgeAck
 				break
 			}
 		}
-	default:
-		return memy.PurgeAck{}, memy.ErrInvalid
 	}
 	if err != nil {
 		return memy.PurgeAck{}, err

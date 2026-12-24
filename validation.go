@@ -177,13 +177,15 @@ func validPurge(p *PurgeReceipt) bool {
 	}
 	seen := make(map[string]bool)
 	for _, result := range p.Sinks {
-		if !validIdentifier(result.Name) || seen[result.Name] || (result.Acknowledged && result.ErrorCode != "") ||
-			(p.State == PurgeComplete && !result.Acknowledged) {
+		if !validIdentifier(result.Name) || seen[result.Name] || (result.Acknowledged && result.ErrorCode != "") {
 			return false
 		}
 		seen[result.Name] = true
 	}
-	return true
+	if p.State == RevocationCommitted || (p.State == PurgePending && len(p.Sinks) == 0) {
+		return true
+	}
+	return p.State == purgeSinkState(p.Sinks)
 }
 
 func validDocument(value any) bool {
@@ -205,6 +207,8 @@ func validDocument(value any) bool {
 	case *sweepJobDisk:
 		return validSweepJob(data)
 	case *activePurgeDisk:
+		return data.Scope.Validate() == nil && validIdentifier(data.OperationID) && validParticipants(data.Participants)
+	case *activeSweepDisk:
 		return data.Scope.Validate() == nil && validIdentifier(data.OperationID)
 	case *purgeJobDisk:
 		return validPurgeJob(data)
@@ -249,7 +253,8 @@ func validPurgeJob(job *purgeJobDisk) bool {
 }
 
 func validAcceptance(data *Acceptance) bool {
-	return validIdentifier(data.ProposalID) && data.ProposalRevision > 0 && data.ProposalRevision <= MaxVersion &&
+	return validPurpose(data.Purpose) &&
+		validIdentifier(data.ProposalID) && data.ProposalRevision > 0 && data.ProposalRevision <= MaxVersion &&
 		validDigest(data.Digest) &&
 		validIdentifier(data.Actor) &&
 		validIdentifier(data.PolicyVersion) &&
@@ -321,3 +326,14 @@ func validPurgeResume(job *purgeJobDisk) bool {
 }
 
 const maxJobCursorLength = 4096
+
+func validParticipants(names []string) bool {
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if !validIdentifier(name) || seen[name] {
+			return false
+		}
+		seen[name] = true
+	}
+	return names != nil
+}

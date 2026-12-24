@@ -12,8 +12,8 @@ import (
 func TestMixedSearchPreservesCoverageAndRejectsStrongerProfile(t *testing.T) {
 	// Arrange.
 	f, index, summary := withSinks(t)
-	receipt, _ := staged(t, f, index, summary)
-	if err := index.Acknowledge(context.Background(), receipt.Visibility); err != nil {
+	receipt, fence := staged(t, f, index, summary)
+	if err := index.Acknowledge(context.Background(), fence, receipt.Visibility); err != nil {
 		t.Fatal(err)
 	}
 	eventual := reference.NewIndex[string]("eventual", nil)
@@ -61,8 +61,8 @@ func TestMixedSearchPreservesCoverageAndRejectsStrongerProfile(t *testing.T) {
 func TestCompositePartialFailureRequiresExplicitDegradedMode(t *testing.T) {
 	// Arrange.
 	f, index, summary := withSinks(t)
-	receipt, _ := staged(t, f, index, summary)
-	if err := index.Acknowledge(context.Background(), receipt.Visibility); err != nil {
+	receipt, fence := staged(t, f, index, summary)
+	if err := index.Acknowledge(context.Background(), fence, receipt.Visibility); err != nil {
 		t.Fatal(err)
 	}
 	failed := reference.NewIndex[string]("failed", nil)

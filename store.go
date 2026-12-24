@@ -32,7 +32,7 @@ func (s Scope) Key() string {
 }
 
 // SchemaVersion is the only supported persisted envelope and database format.
-const SchemaVersion uint32 = 3
+const SchemaVersion uint32 = 4
 
 // validIdentifier compares exact text; it never normalizes identity.
 func validIdentifier(value string) bool {

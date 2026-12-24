@@ -1,0 +1,6 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/skosovsky/memy/schemas/operation-v4.schema.json",
+  "title": "memy operation data v4",
+  "$ref": "document-v4.schema.json#/$defs/operation"
+}

@@ -163,24 +163,39 @@ func BenchmarkLifecycleCost(b *testing.B) {
 	}
 }
 
+func seededCostStore(b *testing.B, adapter string, n int) (*costStore, fixture) {
+	b.Helper()
+	store, _ := costAdapter(b, adapter)
+	counted := &costStore{Store: store}
+	f := newFixture(b, counted)
+	seedCostCorpus(b, f, n)
+	return counted, f
+}
+
 func benchmarkLifecycleCase(b *testing.B, adapter string, n int, operation string) {
 	b.ReportAllocs()
 	var gets, entries, bytesRead, censored int64
 	var decoded, decodeBytes, nodes, copied, sqlRows, sqlValues, sqlBytes int64
 	var latencies []time.Duration
-	for range b.N {
-		b.StopTimer()
-		store, _ := costAdapter(b, adapter)
-		counted := &costStore{Store: store}
-		f := newFixture(b, counted)
-		seedCostCorpus(b, f, n)
+	// Get, Recall and Consolidate leave the corpus intact and share one. Building
+	// it again for every iteration takes hours for the largest size.
+	erases := operation == "SourceForget" || operation == "Sweep"
+	b.StopTimer()
+	counted, f := seededCostStore(b, adapter, n)
+	for i := range b.N {
+		if erases && i > 0 {
+			if err := counted.Close(); err != nil {
+				b.Fatal(err)
+			}
+			counted, f = seededCostStore(b, adapter, n)
+		}
 		counted.gets, counted.entries, counted.bytes = 0, 0, 0
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		metrics := &workcost.Counters{}
 		workcost.Start(metrics)
 		started := time.Now()
 		b.StartTimer()
-		err := runLifecycleCostOperation(ctx, b, f, n, operation)
+		err := runLifecycleCostOperation(ctx, b, f, n, i, operation)
 		b.StopTimer()
 		latencies = append(latencies, time.Since(started))
 		workcost.Stop(metrics)
@@ -200,9 +215,9 @@ func benchmarkLifecycleCase(b *testing.B, adapter string, n int, operation strin
 		gets += counted.gets
 		entries += counted.entries
 		bytesRead += counted.bytes
-		if err := store.Close(); err != nil {
-			b.Fatal(err)
-		}
+	}
+	if err := counted.Close(); err != nil {
+		b.Fatal(err)
 	}
 	b.ReportMetric(float64(gets)/float64(b.N), "get-requests/op")
 	b.ReportMetric(float64(entries)/float64(b.N), "listed-entries/op")
@@ -220,7 +235,7 @@ func runLifecycleCostOperation(
 	ctx context.Context,
 	b *testing.B,
 	f fixture,
-	n int,
+	n, iteration int,
 	operation string,
 ) error {
 	var err error
@@ -249,6 +264,7 @@ func runLifecycleCostOperation(
 			},
 			memy.ExactDedup,
 		)
+		request.OperationID = fmt.Sprintf("cost-consolidate-%d", iteration)
 		_, err = memy.Consolidate(ctx, f.engine, f.actor, f.scope, request, nil)
 	case "SourceForget":
 		var receipt memy.PurgeReceipt

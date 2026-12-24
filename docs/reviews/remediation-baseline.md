@@ -3,8 +3,7 @@
 Captured execution against `e12c8fc0d6fc8346e7b67e5a6ecce4c569b932a2`,
 Go 1.27.1, darwin/arm64. These are historical runtime failures or diagnostics,
 not failures to compile new APIs against old code and not current test results.
-Original probe sources and commands remain in the external
-[memy review archive](</Users/skosovsky/Library/Mobile Documents/com~apple~CloudDocs/Загрузки/Projects/ai/ai-libs/reviews/memy-2026-10-06/README.md>).
+Original probe sources and commands were kept outside of this repository.
 
 ## release
 

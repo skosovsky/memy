@@ -194,6 +194,28 @@ func (c Composite[Q]) Search(
 	query Q,
 	options memy.SearchOptions,
 ) (memy.SearchResult, error) {
+	return c.search(ctx, scope, query, options, nil)
+}
+
+// contribution is one addend of a fused score. It also describes candidates that
+// are rejected later, so it must not leave the package before that check.
+type contribution struct {
+	ref      memy.RevisionRef
+	backend  string
+	source   int // position stated by the backend, 0 when it stated none
+	position int // position among distinct candidates, used by the formula
+	weight   float64
+	k        float64
+	term     float64
+}
+
+func (c Composite[Q]) search(
+	ctx context.Context,
+	scope memy.Scope,
+	query Q,
+	options memy.SearchOptions,
+	trace func(contribution),
+) (memy.SearchResult, error) {
 	if err := c.validate(); err != nil {
 		return memy.SearchResult{}, err
 	}
@@ -228,7 +250,7 @@ func (c Composite[Q]) Search(
 
 		successes++
 		combined.CandidatesTruncated = combined.CandidatesTruncated || result.CandidatesTruncated
-		if fusionErr := c.fuseBackend(fused, backend.ID, result.Candidates); fusionErr != nil {
+		if fusionErr := c.fuseBackend(fused, backend.ID, result.Candidates, trace); fusionErr != nil {
 			return combined, fusionErr
 		}
 	}
@@ -299,6 +321,7 @@ func (c Composite[Q]) fuseBackend(
 	fused map[memy.RevisionRef]memy.Candidate,
 	backendID string,
 	candidates []memy.Candidate,
+	trace func(contribution),
 ) error {
 	seen := make(map[memy.RevisionRef]bool, len(candidates))
 	rank := 0
@@ -316,7 +339,8 @@ func (c Composite[Q]) fuseBackend(
 		value := fused[ref]
 		value.RecordID = ref.RecordID
 		value.Revision = ref.Revision
-		value.Score = memy.ScoreOf(value.Score.Value + weight/(c.RRF.K+float64(rank)))
+		term := weight / (c.RRF.K + float64(rank))
+		value.Score = memy.ScoreOf(value.Score.Value + term)
 		if value.Score.Validate() != nil {
 			return memy.ErrInvalid
 		}
@@ -326,6 +350,15 @@ func (c Composite[Q]) fuseBackend(
 		}
 		value.Signals = append(value.Signals, signal)
 		fused[ref] = value
+		if trace != nil {
+			source := 0
+			if len(candidate.Signals) == 1 {
+				source = signal.Rank
+			}
+			trace(contribution{
+				ref: ref, backend: backendID, source: source, position: rank, weight: weight, k: c.RRF.K, term: term,
+			})
+		}
 	}
 	return nil
 }

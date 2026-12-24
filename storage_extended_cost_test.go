@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -117,14 +118,14 @@ func benchmarkLineageCase(b *testing.B, adapter string, n int, op string) {
 
 func benchmarkSQLiteReopenCase(b *testing.B, n int) {
 	b.ReportAllocs()
+	b.StopTimer()
+	store, path := costAdapter(b, "sqlite")
+	f := newFixture(b, store)
+	seedCostCorpus(b, f, n)
+	if err := store.Close(); err != nil {
+		b.Fatal(err)
+	}
 	for range b.N {
-		b.StopTimer()
-		store, path := costAdapter(b, "sqlite")
-		f := newFixture(b, store)
-		seedCostCorpus(b, f, n)
-		if err := store.Close(); err != nil {
-			b.Fatal(err)
-		}
 		reopened, err := sqlite.Open(context.Background(), path, sqlite.Options{})
 		if err != nil {
 			b.Fatal(err)
@@ -146,41 +147,32 @@ func benchmarkSQLiteReopenCase(b *testing.B, n int) {
 	}
 }
 
+// One callback is held for 50ms and covers many writes to other scopes, each in a
+// new scope. A store that blocked them would show the rest of the 50ms as latency.
 func benchmarkCallbackContentionCase(b *testing.B, adapter string) {
 	b.ReportAllocs()
-	var waits []time.Duration
+	b.StopTimer()
+	store, _ := costAdapter(b, adapter)
+	f := newFixture(b, store)
+	seedCostCorpus(b, f, 2)
+	release, done := holdCallback(b, f)
+	waits := make([]time.Duration, 0, b.N)
 	for iteration := range b.N {
-		b.StopTimer()
-		store, _ := costAdapter(b, adapter)
-		f := newFixture(b, store)
-		seedCostCorpus(b, f, 2)
-		entered, release := make(chan struct{}), make(chan struct{})
-		done := make(chan error, 1)
-		go func() {
-			_, err := memy.Recall(
-				b.Context(),
-				f.engine,
-				f.actor,
-				f.scope,
-				"fixed",
-				costSearch{},
-				heldRanker{entered, release},
-				memy.RecallOptions{
-					Search: memy.SearchOptions{MaxCandidates: memy.MaxSearchCandidates},
-					Limit:  2,
-				},
-			)
-			done <- err
-		}()
-		<-entered
-		releaseTimer := time.AfterFunc(50*time.Millisecond, func() { close(release) })
+		select {
+		case <-release:
+			if err := <-done; err != nil {
+				b.Fatal(err)
+			}
+			release, done = holdCallback(b, f)
+		default:
+		}
 		b.StartTimer()
 		started := time.Now()
 		for _, subject := range []string{"B", "C"} {
 			scope := f.scope
-			scope.Subject = subject
+			scope.Subject = fmt.Sprintf("%s-%d", subject, iteration)
 			err := store.Update(b.Context(), scope, func(bucket memy.Bucket) error {
-				_, err := bucket.Put(fmt.Sprintf("write-%d", iteration), 0, []byte("live"))
+				_, err := bucket.Put("write", 0, []byte("live"))
 				return err
 			})
 			if err != nil {
@@ -189,19 +181,41 @@ func benchmarkCallbackContentionCase(b *testing.B, adapter string) {
 		}
 		waits = append(waits, time.Since(started))
 		b.StopTimer()
-		// The callback is released 50ms after entry for identical before/after timing.
-		_ = releaseTimer
-		if err := <-done; err != nil {
-			b.Fatal(err)
-		}
-		if err := store.Close(); err != nil {
-			b.Fatal(err)
-		}
+	}
+	if err := errors.Join(<-done, store.Close()); err != nil {
+		b.Fatal(err)
 	}
 	slices.Sort(waits)
 	b.ReportMetric(float64(waits[len(waits)/2]), "write-p50-ns")
 	b.ReportMetric(float64(waits[(len(waits)-1)*95/100]), "write-p95-ns")
 	b.ReportMetric(50000000, "held-callback-ns")
+}
+
+// holdCallback returns while a Recall waits inside its ranker. release is closed
+// 50ms later, done receives the result of the Recall.
+func holdCallback(b *testing.B, f fixture) (<-chan struct{}, <-chan error) {
+	b.Helper()
+	entered, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := memy.Recall(
+			b.Context(),
+			f.engine,
+			f.actor,
+			f.scope,
+			"fixed",
+			costSearch{},
+			heldRanker{entered, release},
+			memy.RecallOptions{
+				Search: memy.SearchOptions{MaxCandidates: memy.MaxSearchCandidates},
+				Limit:  2,
+			},
+		)
+		done <- err
+	}()
+	<-entered
+	time.AfterFunc(50*time.Millisecond, func() { close(release) })
+	return release, done
 }
 
 func runLineageCostOperation(ctx context.Context, b *testing.B, f fixture, n int, op string) error {

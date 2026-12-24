@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/skosovsky/memy"
+	"github.com/skosovsky/memy/internal/purgebatch"
 	"github.com/skosovsky/memy/internal/workcost"
 )
 
@@ -16,11 +17,17 @@ type Index[Q any] struct {
 	mu           sync.Mutex
 	name         string
 	match        func(Q, memy.Candidate) bool
-	pending      map[memy.Scope]map[memy.RevisionRef]memy.Candidate
-	visible      map[memy.Scope]map[memy.RevisionRef]memy.Candidate
+	pending      map[memy.Scope]map[memy.RevisionRef]indexEntry
+	visible      map[memy.Scope]map[memy.RevisionRef]indexEntry
+	epochs       map[memy.Scope]memy.Version
 	changed      chan struct{}
 	failure      error
 	purgeFailure error
+}
+
+type indexEntry struct {
+	score memy.Score
+	epoch memy.Version
 }
 
 // NewIndex creates an empty index, or returns nil for an invalid name.
@@ -32,8 +39,9 @@ func NewIndex[Q any](name string, match func(Q, memy.Candidate) bool) *Index[Q] 
 	return &Index[Q]{
 		name:    name,
 		match:   match,
-		pending: make(map[memy.Scope]map[memy.RevisionRef]memy.Candidate),
-		visible: make(map[memy.Scope]map[memy.RevisionRef]memy.Candidate),
+		pending: make(map[memy.Scope]map[memy.RevisionRef]indexEntry),
+		visible: make(map[memy.Scope]map[memy.RevisionRef]indexEntry),
+		epochs:  make(map[memy.Scope]memy.Version),
 		changed: make(chan struct{}), mu: sync.Mutex{}, failure: nil, purgeFailure: nil,
 	}
 }
@@ -47,50 +55,72 @@ func (*Index[Q]) Capabilities() memy.SearchCapabilities {
 }
 
 // Stage queues candidate metadata without making it visible.
-func (i *Index[Q]) Stage(ctx context.Context, scope memy.Scope, candidate memy.Candidate) error {
+func (i *Index[Q]) Stage(ctx context.Context, fence memy.EpochFence, candidate memy.Candidate) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := scope.Validate(); err != nil {
+	if err := validateWriteFence(fence); err != nil {
 		return err
 	}
-	if i == nil || (memy.RevisionRef{RecordID: candidate.RecordID, Revision: candidate.Revision}).Validate() != nil ||
-		candidate.Score.Validate() != nil {
+	ref := memy.RevisionRef{RecordID: candidate.RecordID, Revision: candidate.Revision}
+	if i == nil || ref.Validate() != nil || candidate.Score.Validate() != nil {
 		return memy.ErrInvalid
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if i.failure != nil {
 		return i.failure
 	}
-	candidate.Signals = nil
-	if i.pending[scope] == nil {
-		i.pending[scope] = make(map[memy.RevisionRef]memy.Candidate)
+	scope := fence.Scope
+	if fence.Epoch < i.epochs[scope] {
+		return memy.ErrStaleInput
 	}
-	i.pending[scope][memy.RevisionRef{RecordID: candidate.RecordID, Revision: candidate.Revision}] = candidate
+	i.epochs[scope] = fence.Epoch
+	if i.pending[scope] == nil {
+		i.pending[scope] = make(map[memy.RevisionRef]indexEntry)
+	}
+	i.pending[scope][ref] = indexEntry{score: candidate.Score, epoch: fence.Epoch}
 	return nil
 }
 
 // Acknowledge publishes one staged revision. Purge deletes staged entries too,
 // so a delayed acknowledgement cannot republish a purged candidate.
-func (i *Index[Q]) Acknowledge(ctx context.Context, token memy.VisibilityToken) error {
-	if err := ctx.Err(); err != nil {
+// Repeating publication of a visible revision at the same epoch succeeds.
+// An outdated fence returns ErrStaleInput. A revision neither staged nor
+// visible at the requested epoch returns ErrNotFound.
+func (i *Index[Q]) Acknowledge(ctx context.Context, fence memy.EpochFence, token memy.VisibilityToken) error {
+	if err := validateWriteFence(fence); err != nil {
 		return err
+	}
+	if token.Scope != fence.Scope {
+		return memy.ErrScopeViolation
+	}
+	key := memy.RevisionRef{RecordID: token.RecordID, Revision: token.Revision}
+	if i == nil || key.Validate() != nil {
+		return memy.ErrInvalid
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	key := memy.RevisionRef{RecordID: token.RecordID, Revision: token.Revision}
-	if _, ok := i.visible[token.Scope][key]; ok {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	candidate, ok := i.pending[token.Scope][key]
-	if !ok {
+	if fence.Epoch < i.epochs[fence.Scope] {
+		return memy.ErrStaleInput
+	}
+	entry, ok := i.pending[token.Scope][key]
+	if !ok || entry.epoch != fence.Epoch {
+		if visible, exists := i.visible[token.Scope][key]; exists && visible.epoch == fence.Epoch {
+			return nil
+		}
 		return memy.ErrNotFound
 	}
 	if i.visible[token.Scope] == nil {
-		i.visible[token.Scope] = make(map[memy.RevisionRef]memy.Candidate)
+		i.visible[token.Scope] = make(map[memy.RevisionRef]indexEntry)
 	}
-	i.visible[token.Scope][key] = candidate
+	i.visible[token.Scope][key] = entry
 	delete(i.pending[token.Scope], key)
 	if len(i.pending[token.Scope]) == 0 {
 		delete(i.pending, token.Scope)
@@ -194,9 +224,13 @@ func (i *Index[Q]) visibleResult(scope memy.Scope, query Q, maximum int) memy.Se
 		Candidates: make([]memy.Candidate, 0), CandidatesTruncated: false,
 		Coverage: []memy.Coverage{{Backend: i.name, Status: coverageReady, MinimumSatisfied: true}},
 	}
-	for _, candidate := range i.pending[scope] {
+	for ref, entry := range i.pending[scope] {
 		workcost.SearchCandidate()
-		if i.match == nil || i.match(query, candidate) {
+		if i.match == nil ||
+			i.match(
+				query,
+				memy.Candidate{RecordID: ref.RecordID, Revision: ref.Revision, Score: entry.score, Signals: nil},
+			) {
 			result.Coverage[0].Status = coveragePending
 			break
 		}
@@ -205,8 +239,9 @@ func (i *Index[Q]) visibleResult(scope memy.Scope, query Q, maximum int) memy.Se
 	// candidate, so arbitrary pure matchers still see every scoped candidate.
 	limit := min(maximum, len(i.visible[scope]))
 	result.Candidates = make([]memy.Candidate, 0, limit)
-	for _, candidate := range i.visible[scope] {
+	for ref, entry := range i.visible[scope] {
 		workcost.SearchCandidate()
+		candidate := memy.Candidate{RecordID: ref.RecordID, Revision: ref.Revision, Score: entry.score, Signals: nil}
 		if i.match != nil && !i.match(query, candidate) {
 			continue
 		}
@@ -243,23 +278,23 @@ func (i *Index[Q]) pendingResult(err error) (memy.SearchResult, error) {
 
 // Purge removes visible and pending artifacts in the batch's exact scope.
 func (i *Index[Q]) Purge(ctx context.Context, batch memy.PurgeBatch) (memy.PurgeAck, error) {
-	if err := ctx.Err(); err != nil {
+	if err := purgebatch.Validate(batch); err != nil {
 		return memy.PurgeAck{}, err
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return memy.PurgeAck{}, err
+	}
 	if i.purgeFailure != nil {
 		return memy.PurgeAck{}, i.purgeFailure
 	}
-	selected := make(map[string]bool, len(batch.Records))
-	for _, id := range batch.Records {
-		selected[id] = true
-	}
-	for _, scopes := range []map[memy.Scope]map[memy.RevisionRef]memy.Candidate{i.visible, i.pending} {
+	i.epochs[batch.Scope] = max(i.epochs[batch.Scope], batch.Epoch)
+	selected := purgeSelection(batch)
+	for _, scopes := range []map[memy.Scope]map[memy.RevisionRef]indexEntry{i.visible, i.pending} {
 		values := scopes[batch.Scope]
-		for ref := range values {
-			if selected[ref.RecordID] || batch.Selector.Kind == memy.SelectScope ||
-				batch.Selector.Kind == memy.SelectSubject {
+		for ref, entry := range values {
+			if entry.epoch < batch.Epoch && (selected == nil || selected[ref.RecordID]) {
 				delete(values, ref)
 			}
 		}

@@ -1,11 +1,11 @@
 # Toolchain and configuration maintenance
 
-## Current configuration — 2026-10-08
+## Current configuration
 
-Go checks and releases use all automatically discovered modules: the root, tools, and integration/consumer.
+Go 1.27.5 checks and releases use all automatically discovered modules: the root, tools, and integration/consumer.
 Run `make lint`, `make test`, `make test-integration`, and `make test-e2e`; see [verification](verification.md).
-Release is a shell state machine verified by Go fixtures; Python tooling has
-been removed. Examples are built, and their Go tests run with the other tests.
+Bash manages release state. Python 3.9+ checks discovery and builds private proxy archives.
+Build govulncheck v1.11.0 with the project Go toolchain before running tests. Examples are built, and their Go tests run with the other tests.
 
 ## Historical remediation configuration — 2026-10-06
 

@@ -254,11 +254,12 @@ func TestIndexBoundAndDetachedSignals(t *testing.T) {
 	signal := []memy.SearchSignal{{Backend: "fake", Rank: 99, Score: memy.ScoreOf(100)}}
 	for _, value := range []memy.Candidate{candidate("b", 10), candidate("a", 10), candidate("c", 20)} {
 		value.Signals = signal
-		if err := index.Stage(ctx, portScope(), value); err != nil {
+		if err := index.Stage(ctx, memy.EpochFence{Scope: portScope(), Epoch: 0}, value); err != nil {
 			t.Fatal(err)
 		}
 		if err := index.Acknowledge(
 			ctx,
+			memy.EpochFence{Scope: portScope(), Epoch: 0},
 			memy.VisibilityToken{Scope: portScope(), RecordID: value.RecordID, Revision: 1},
 		); err != nil {
 			t.Fatal(err)
@@ -289,7 +290,7 @@ func TestIndexValidationAndEventualMinimum(t *testing.T) {
 		}
 	}
 	for _, value := range []memy.Candidate{candidate(" ", 1), candidate("x", math.Inf(1)), {RecordID: "x", Revision: 0}} {
-		if !errors.Is(index.Stage(ctx, portScope(), value), memy.ErrInvalid) {
+		if !errors.Is(index.Stage(ctx, memy.EpochFence{Scope: portScope(), Epoch: 0}, value), memy.ErrInvalid) {
 			t.Fatalf("stage %+v", value)
 		}
 	}

@@ -1,7 +1,7 @@
 # Review remediation contracts
 
 This is the implemented normative remediation contract, approved before source
-changes. The pre-remediation baseline at e12c8fc does not satisfy these contracts. Existing persisted schema remains v3; representation identities
+changes. The pre-remediation baseline at e12c8fc does not satisfy these contracts. Current persisted schema is v4; representation identities
 below change explicitly rather than enabling permissive compatibility readers.
 
 ## JSONCodec: json/v2
@@ -147,7 +147,7 @@ fixtures and cannot be inferred from a host Verify callback or coverage flag.
 SweepResult.Work is renamed BudgetCharged in the Go API, without a compatibility
 field. It is a charged invocation allowance, including conservative callback
 reservation on success, not backend CPU/I/O measurements. The persisted pass and
-operation identity do not include this response field, so schema 3 is unchanged.
+operation identity do not include this response field, so schema 4 is unchanged.
 MaxBytes keeps its Go name with an explicit per-storage-page contract; output
 ProjectionBudget.Max is a separate delivered-body budget.
 
@@ -157,7 +157,7 @@ hosts inspect the latter first to distinguish recoverable maintenance from retir
 identity. No timer removes a fence. A revoked identity does not gain the maintenance
 discriminator. Reauthorization and all existing exclusion rules remain enforced.
 
-A SQLite file with no application tables can bootstrap schema 3. An existing
+A SQLite file with no application tables can bootstrap schema 4. An existing
 application database must contain its schema row, cursor secret and every required
 data table; missing tables are ErrSchema, never silently recreated. Secondary
 indexes may be recreated after table validation. This is supported local-file

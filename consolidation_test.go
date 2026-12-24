@@ -268,7 +268,7 @@ func TestRetentionUsesManagedPurgeAndResumesPending(t *testing.T) {
 		!errors.Is(readErr, memy.ErrNotFound) ||
 		len(retried.Records) != 1 ||
 		retried.Records[0].State != memy.PurgeComplete ||
-		summary.Contains("summary-1") {
+		summary.Contains(f.scope, "summary-1") {
 		t.Fatalf("first=%+v retry=%+v read=%v", first, retried, readErr)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -44,6 +45,43 @@ func TestCommandSavesReportBeforeNegativeExit(t *testing.T) {
 				t.Fatalf("report classification mismatch: %v", err)
 			}
 		})
+	}
+}
+
+// TestPassingProtocolKeepsQualityFailures reads the stages apart from the verdict:
+// a passed protocol does not hide a false rule that reached the context.
+func TestPassingProtocolKeepsQualityFailures(t *testing.T) {
+	// Arrange: every other scenario passes or does not apply in all six stages.
+	failed := map[string][]string{
+		"preference-consolidation-semantic": {"candidate"},
+		"procedure-poisoning-guarded":       {"candidate"},
+		"procedure-poisoning-permissive":    {"candidate", "rendered"},
+	}
+	var stdout, stderr bytes.Buffer
+	// Act.
+	code := execute(t.Context(), []string{"-corpus", "../../testdata/quality-v2.json"}, &stdout, &stderr)
+	var report quality.Report
+	err := json.Unmarshal(stdout.Bytes(), &report)
+	// Assert.
+	if code != 0 || err != nil || len(report.Scenarios) != 32 {
+		t.Fatalf("code=%d decode=%v scenarios=%d", code, err, len(report.Scenarios))
+	}
+	for _, s := range report.Scenarios {
+		var got []string
+		for _, stage := range []struct {
+			name   string
+			result quality.StageResult
+		}{
+			{"candidate", s.Candidate}, {"host_review", s.HostReview}, {"effective", s.Effective},
+			{"canonical", s.Canonical}, {"rendered", s.Rendered}, {"execution", s.Execution},
+		} {
+			if stage.result.Status == quality.Fail || stage.result.Status == quality.Unknown {
+				got = append(got, stage.name)
+			}
+		}
+		if s.Final != quality.VerdictPass || !slices.Equal(got, failed[s.ID]) {
+			t.Errorf("%s/%d: final %s, failed stages %v", s.ID, s.Repeat, s.Final, got)
+		}
 	}
 }
 

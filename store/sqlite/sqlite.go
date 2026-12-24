@@ -58,7 +58,7 @@ type Store struct {
 	closed   atomic.Bool
 }
 
-// Open initializes or validates schema v3. Path must refer to a real local
+// Open initializes or validates schema v4. Path must refer to a real local
 // file; temporary/in-memory databases would violate Durable capabilities.
 func Open(ctx context.Context, path string, options Options) (*Store, error) {
 	if path == "" || path == ":memory:" {
@@ -138,7 +138,11 @@ func (s *Store) initialize(ctx context.Context) error {
 		return storageError(err)
 	}
 	if !existing {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO memy_schema(singleton,version) VALUES(1,3)`); err != nil {
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO memy_schema(singleton,version) VALUES(1,?)`,
+			memy.SchemaVersion,
+		); err != nil {
 			return storageError(err)
 		}
 	}

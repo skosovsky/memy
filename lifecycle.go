@@ -151,8 +151,9 @@ type Proposal[P, R any] struct {
 	Retention  Retention
 }
 
-// Acceptance binds a single proposal and a host identity/policy decision.
+// Acceptance binds a single proposal to a host decision for one exact purpose.
 type Acceptance struct {
+	Purpose          string    `json:"purpose"`
 	ProposalID       string    `json:"proposal_id"`
 	ProposalRevision Version   `json:"proposal_revision"`
 	Digest           string    `json:"digest"`

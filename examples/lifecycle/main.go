@@ -16,10 +16,9 @@ import (
 )
 
 const (
-	examplePurpose         = "assist"
-	preferenceKey          = "timezone"
-	recallLimit            = 5
-	visibilityProbeTimeout = 10 * time.Millisecond
+	examplePurpose = "assist"
+	preferenceKey  = "timezone"
+	recallLimit    = 5
 )
 
 type Preference struct {
@@ -106,12 +105,15 @@ func run() error {
 	if operationErr != nil {
 		return operationErr
 	}
+	if err := requireNoRecord(ctx, engine, actor, scope); err != nil {
+		return err
+	}
 	receipt, operationErr := acceptAndCommit(ctx, engine, actor, scope, proposals[0], "initial", 0, memy.Append, nil)
 	if operationErr != nil {
 		return operationErr
 	}
 	fmt.Printf(
-		"Extracted %d proposals; accepted timezone only; canonical revision %d.\n",
+		"Extracted %d proposals, no record yet; accepted timezone only, no record yet; commit gave revision %d.\n",
 		len(proposals),
 		receipt.Revision,
 	)
@@ -139,19 +141,12 @@ func demonstrateRecallAndForget(
 	actor AuthenticatedUser, scope memy.Scope, index *reference.Index[string],
 	summary *reference.ProjectionSink, receipt memy.CommitReceipt,
 ) error {
-	record, operationErr := engine.Get(
-		ctx,
-		actor,
-		scope,
-		preferenceKey,
-		memy.ReadOptions{
-			Purpose:          examplePurpose,
-			ValidAsOf:        time.Time{},
-			RecordedAsOf:     time.Time{},
-			IncludeUnknown:   false,
-			IncludeConflicts: false,
-		},
-	)
+	fence, operationErr := engine.Fence(ctx, actor, scope, examplePurpose)
+	if operationErr != nil {
+		return operationErr
+	}
+	read := memy.ReadOptions{Purpose: examplePurpose}
+	record, operationErr := engine.Get(ctx, actor, scope, preferenceKey, read)
 	if operationErr != nil {
 		return operationErr
 	}
@@ -175,40 +170,41 @@ func demonstrateRecallAndForget(
 		record.Payload.Value,
 		record.Revision,
 	)
-	lineage, operationErr := stageDerivedRecord(ctx, engine, actor, scope, index, summary, record)
+	lineage, operationErr := stageDerivedRecord(ctx, engine, actor, fence, index, summary, record)
 	if operationErr != nil {
 		return operationErr
 	}
 	options := memy.RecallOptions{
-		Read: memy.ReadOptions{
-			Purpose:          examplePurpose,
-			ValidAsOf:        time.Time{},
-			RecordedAsOf:     time.Time{},
-			IncludeUnknown:   false,
-			IncludeConflicts: false,
-		},
+		Read:   read,
 		Search: memy.SearchOptions{MaxCandidates: memy.MaxSearchCandidates, Minimum: &receipt.Visibility},
 		Limit:  recallLimit,
 	}
-	wait, cancel := context.WithTimeout(ctx, visibilityProbeTimeout)
-	_, pendingErr := memy.Recall(
-		wait,
+	// Inspect the staged result before publishing. No timer is needed to
+	// observe lag because this host controls the acknowledgement.
+	probe := options
+	probe.Search.Minimum = nil
+	pending, pendingErr := memy.Recall(
+		ctx,
 		engine,
 		actor,
 		scope,
 		preferenceKey,
 		index,
 		memy.ScoreRanker[Preference, SourceRef]{},
-		options,
+		probe,
 	)
-	cancel()
-	if !errors.Is(pendingErr, memy.ErrVisibilityPending) {
-		return fmt.Errorf("expected visibility pending: %w", pendingErr)
+	if pendingErr != nil {
+		return pendingErr
 	}
-	if err := index.Acknowledge(ctx, receipt.Visibility); err != nil {
+	if len(pending.Records) != 0 || len(pending.Coverage) != 1 || pending.Coverage[0].Status != "pending" {
+		return errors.New("expected a staged revision with pending coverage")
+	}
+	if err := engine.WithDerivedWrite(ctx, actor, fence, examplePurpose, lineage, func(c context.Context) error {
+		return index.Acknowledge(c, fence, receipt.Visibility)
+	}); err != nil {
 		return err
 	}
-	wait, cancel = context.WithTimeout(ctx, time.Second)
+	wait, cancel := context.WithTimeout(ctx, time.Second)
 	recalled, operationErr := memy.Recall(
 		wait,
 		engine,
@@ -290,6 +286,11 @@ func demonstrateProjectionAndForget(
 	if purge.State != memy.PurgePending {
 		return errors.New("partial deletion incorrectly reported complete")
 	}
+	// The index already acknowledged this chunk. Recovery retries only the
+	// summary. Copies outside the registered sinks require separate cleanup.
+	if _, err := engine.Fence(ctx, actor, scope, examplePurpose); !errors.Is(err, memy.ErrMaintenance) {
+		return errors.New("pending purge did not fence its scope")
+	}
 	summary.FailPurge(nil)
 	purge, operationErr = recoverForgetWithSweep(ctx, engine, actor, scope, forget.OperationID)
 	if operationErr != nil {
@@ -315,12 +316,12 @@ func recoverForgetWithSweep(
 			if receipt.Batch.OperationID == forgetID {
 				recovered = receipt
 			}
-			if receipt.State == memy.PurgePending || receipt.State == memy.PurgeFailed {
-				return recovered, errors.New("sink still unavailable; scheduler must resume later")
-			}
 		}
 		if err != nil {
 			return recovered, err
+		}
+		if sinkErr := recoverySinkError(request.OperationID, result.Records); sinkErr != nil {
+			return recovered, sinkErr
 		}
 		if result.Complete {
 			if recovered.State != memy.PurgeComplete {
@@ -329,6 +330,28 @@ func recoverForgetWithSweep(
 			return recovered, nil
 		}
 	}
+}
+
+func recoverySinkError(sweepID string, receipts []memy.PurgeReceipt) error {
+	for _, receipt := range receipts {
+		for _, sink := range receipt.Sinks {
+			if !sink.Acknowledged && sink.ErrorCode != "" {
+				return fmt.Errorf("resume sweep %s after repairing %s (%s)", sweepID, sink.Name, sink.ErrorCode)
+			}
+		}
+	}
+	return nil
+}
+
+func requireNoRecord(
+	ctx context.Context, engine *memy.Engine[Preference, SourceRef, AuthenticatedUser],
+	actor AuthenticatedUser, scope memy.Scope,
+) error {
+	_, err := engine.Get(ctx, actor, scope, preferenceKey, memy.ReadOptions{Purpose: examplePurpose})
+	if errors.Is(err, memy.ErrNotFound) {
+		return nil
+	}
+	return errors.Join(errors.New("a record exists before its first commit"), err)
 }
 
 func acceptAndCommit(
@@ -342,15 +365,22 @@ func acceptAndCommit(
 	mode memy.ReconcileMode,
 	refs []memy.RevisionRef,
 ) (memy.CommitReceipt, error) {
+	// Keep the exact decision and use its reviewed purpose for the commit.
 	acceptance, operationErr := engine.Accept(ctx, actor, scope, p.ID, p.Digest, p.Revision, examplePurpose)
 	if operationErr != nil {
 		return memy.CommitReceipt{}, operationErr
+	}
+	// Extraction proposes, acceptance decides, only Commit creates the record.
+	if expected == 0 {
+		if err := requireNoRecord(ctx, engine, actor, scope); err != nil {
+			return memy.CommitReceipt{}, err
+		}
 	}
 	return engine.Commit(
 		ctx,
 		actor,
 		scope,
-		examplePurpose,
+		acceptance.Purpose,
 		memy.CommitRequest{
 			OperationID: operation,
 			ProposalID:  p.ID,
@@ -450,23 +480,19 @@ func correctTimezone(
 
 func stageDerivedRecord(
 	ctx context.Context, engine *memy.Engine[Preference, SourceRef, AuthenticatedUser],
-	actor AuthenticatedUser, scope memy.Scope, index *reference.Index[string],
+	actor AuthenticatedUser, fence memy.EpochFence, index *reference.Index[string],
 	summary *reference.ProjectionSink, record memy.Record[Preference, SourceRef],
 ) ([]memy.RevisionRef, error) {
-	fence, operationErr := engine.Fence(ctx, actor, scope, examplePurpose)
-	if operationErr != nil {
-		return nil, operationErr
-	}
 	lineage := []memy.RevisionRef{{RecordID: record.ID, Revision: record.Revision}}
 	if err := engine.WithDerivedWrite(ctx, actor, fence, examplePurpose, lineage, func(ctx context.Context) error {
 		if err := index.Stage(
 			ctx,
-			scope,
+			fence,
 			memy.Candidate{RecordID: record.ID, Revision: record.Revision, Score: memy.ScoreOf(1), Signals: nil},
 		); err != nil {
 			return err
 		}
-		return summary.Put(ctx, "timezone-summary", scope, lineage, []byte(record.Payload.Value))
+		return summary.Put(ctx, "timezone-summary", fence, lineage, []byte(record.Payload.Value))
 	}); err != nil {
 		return nil, err
 	}

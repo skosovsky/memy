@@ -25,8 +25,9 @@ const (
 )
 
 type activePurgeDisk struct {
-	Scope       Scope  `json:"scope"`
-	OperationID string `json:"operation_id"`
+	Participants []string `json:"participants"`
+	Scope        Scope    `json:"scope"`
+	OperationID  string   `json:"operation_id"`
 }
 type purgeJobDisk struct {
 	Scope       Scope  `json:"scope"`
@@ -113,12 +114,18 @@ func (e *Engine[P, R, A]) beginPurge(
 	decision Decision,
 	request ForgetRequest,
 	requestDigest string,
+	initial *PurgeReceipt,
 ) error {
 	_, opVersion, exists, operationErr := operation(b, request.OperationID, "forget", requestDigest)
 	if operationErr != nil {
 		return operationErr
 	}
 	if exists {
+		state, _, err := loadPurgeAdvance(b, scope, request.OperationID)
+		if err != nil {
+			return err
+		}
+		*initial = state.receipt
 		return e.reauthorize(ctx, authority, scope, ActionForget, purpose, decision)
 	}
 	if guardErr := activePurgeGate(b, scope); guardErr != nil {
@@ -148,6 +155,10 @@ func (e *Engine[P, R, A]) beginPurge(
 	if guardErr := persistRevocation(b, request, epoch.Value); guardErr != nil {
 		return guardErr
 	}
+	names := make([]string, len(e.config.Sinks))
+	for i, sink := range e.config.Sinks {
+		names[i] = sink.Name()
+	}
 	activeVersion, err := b.Get("active_purge")
 	if err != nil {
 		return err
@@ -157,7 +168,7 @@ func (e *Engine[P, R, A]) beginPurge(
 		"active_purge",
 		"purge-active",
 		activeVersion.Version,
-		activePurgeDisk{scope, request.OperationID},
+		activePurgeDisk{Scope: scope, OperationID: request.OperationID, Participants: names},
 	); err != nil {
 		return err
 	}
@@ -173,6 +184,24 @@ func (e *Engine[P, R, A]) beginPurge(
 	if guardErr := writeDocument(b, objectKey("purge_job", request.OperationID), "purge-job", 0, job); guardErr != nil {
 		return guardErr
 	}
+	receipt := initialPurgeReceipt(scope, request, epoch, names)
+	if guardErr := writeDocument(b, objectKey("purge", request.OperationID), "purge", 0, receipt); guardErr != nil {
+		return guardErr
+	}
+	if err := writeDocument(
+		b,
+		objectKey("operation", request.OperationID),
+		"operation",
+		opVersion,
+		operationDisk{Action: "forget", Digest: requestDigest, Proposals: nil, Receipt: nil, Epoch: nil},
+	); err != nil {
+		return err
+	}
+	*initial = receipt
+	return nil
+}
+
+func initialPurgeReceipt(scope Scope, request ForgetRequest, epoch epochDisk, names []string) PurgeReceipt {
 	receipt := PurgeReceipt{
 		Batch: PurgeBatch{
 			OperationID: request.OperationID,
@@ -187,19 +216,10 @@ func (e *Engine[P, R, A]) beginPurge(
 		Sinks:             []SinkResult{},
 		CanonicalComplete: false,
 	}
-	for _, sink := range e.config.Sinks {
-		receipt.Sinks = append(receipt.Sinks, SinkResult{Name: sink.Name(), Acknowledged: false, ErrorCode: ""})
+	for _, name := range names {
+		receipt.Sinks = append(receipt.Sinks, SinkResult{Name: name, Acknowledged: false, ErrorCode: ""})
 	}
-	if guardErr := writeDocument(b, objectKey("purge", request.OperationID), "purge", 0, receipt); guardErr != nil {
-		return guardErr
-	}
-	return writeDocument(
-		b,
-		objectKey("operation", request.OperationID),
-		"operation",
-		opVersion,
-		operationDisk{Action: "forget", Digest: requestDigest, Proposals: nil, Receipt: nil, Epoch: nil},
-	)
+	return receipt
 }
 
 func enqueuePurge(b Bucket, job *purgeJobDisk, id string) error {
@@ -357,7 +377,7 @@ func finishPurgeJob(b Bucket, receipt *PurgeReceipt) error {
 	if job.Scope != receipt.Batch.Scope || job.OperationID != receipt.Batch.OperationID || job.Phase != purgePhaseAck {
 		return ErrSchema
 	}
-	activeVersion, err := boundActivePurge(b, job)
+	activeVersion, err := boundActivePurge(b, job, receipt.Sinks)
 	if err != nil {
 		return err
 	}
@@ -375,7 +395,7 @@ func finishPurgeJob(b Bucket, receipt *PurgeReceipt) error {
 	return writeDocument(b, objectKey("purge_job", job.OperationID), "purge-job", version, job)
 }
 
-func boundActivePurge(b Bucket, job purgeJobDisk) (Version, error) {
+func boundActivePurge(b Bucket, job purgeJobDisk, sinks []SinkResult) (Version, error) {
 	var active activePurgeDisk
 	version, err := readDocument(b, "active_purge", "purge-active", &active)
 	if errors.Is(err, ErrNotFound) {
@@ -384,7 +404,8 @@ func boundActivePurge(b Bucket, job purgeJobDisk) (Version, error) {
 	if err != nil {
 		return 0, err
 	}
-	if active.Scope != job.Scope || active.OperationID != job.OperationID {
+	if active.Scope != job.Scope || active.OperationID != job.OperationID ||
+		!samePurgeParticipants(sinks, active.Participants) {
 		return 0, ErrSchema
 	}
 	return version, nil
@@ -900,7 +921,7 @@ func loadPurgeAdvance(b Bucket, scope Scope, operationID string) (purgeAdvanceDi
 		}
 		return purgeAdvanceDisk{receipt, job, receiptVersion, jobVersion}, true, nil
 	}
-	if _, err := boundActivePurge(b, job); err != nil {
+	if _, err := boundActivePurge(b, job, receipt.Sinks); err != nil {
 		return purgeAdvanceDisk{}, false, err
 	}
 	if job.Phase == purgePhaseAck {

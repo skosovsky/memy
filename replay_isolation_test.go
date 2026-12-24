@@ -190,12 +190,16 @@ func TestRankerCannotRewriteConsumerMapsOrProvenance(t *testing.T) {
 	index := reference.NewIndex[string]("index", nil)
 	if err := index.Stage(
 		context.Background(),
-		f.scope,
+		memy.EpochFence{Scope: f.scope, Epoch: 0},
 		memy.Candidate{RecordID: "map", Revision: 1, Score: memy.ScoreOf(1)},
 	); err != nil {
 		t.Fatal(err)
 	}
-	if err := index.Acknowledge(context.Background(), r.Visibility); err != nil {
+	if err := index.Acknowledge(
+		context.Background(),
+		memy.EpochFence{Scope: f.scope, Epoch: 0},
+		r.Visibility,
+	); err != nil {
 		t.Fatal(err)
 	}
 	malicious := rankerFunc[map[string]string, map[string]string](

@@ -471,8 +471,16 @@ func (e *Engine[P, R, A]) Accept(
 		); err != nil {
 			return err
 		}
-		result = Acceptance{ProposalID: id, ProposalRevision: revision, Digest: proposalDigest, Actor: decision.Actor,
-			Scope: scope, PolicyVersion: decision.PolicyVersion, ExpiresAt: decision.ExpiresAt}
+		result = Acceptance{
+			Purpose:          purpose,
+			ProposalID:       id,
+			ProposalRevision: revision,
+			Digest:           proposalDigest,
+			Actor:            decision.Actor,
+			Scope:            scope,
+			PolicyVersion:    decision.PolicyVersion,
+			ExpiresAt:        decision.ExpiresAt,
+		}
 		return persistAcceptance(b, p, version, result)
 	})
 	if operationErr != nil {

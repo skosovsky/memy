@@ -1,0 +1,1601 @@
+// Valid synthetic histories written only through the public v0.4.2 API.
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	m "github.com/skosovsky/memy"
+	"github.com/skosovsky/memy/reference"
+	"github.com/skosovsky/memy/store/sqlite"
+)
+
+type P = m.Proposal[string, string]
+type S = m.Suggestion[string, string]
+
+func ck(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+type ttl struct{ at map[string]time.Time }
+
+func (r ttl) Evaluate(_ context.Context, _ m.Scope, p string) (m.Retention, error) {
+	return m.Retention{PolicyVersion: "ttl", ExpiresAt: r.at[p]}, nil
+}
+
+type sink struct {
+	name string
+	fail func() bool
+}
+
+func (s sink) Name() string { return s.name }
+func (s sink) Purge(_ context.Context, b m.PurgeBatch) (m.PurgeAck, error) {
+	if s.fail != nil && s.fail() {
+		return m.PurgeAck{}, errors.New("unavailable")
+	}
+	return m.PurgeAck{OperationID: b.OperationID, Epoch: b.Epoch, Chunk: b.Chunk, Sink: s.name}, nil
+}
+
+type w struct {
+	e     *m.Engine[string, string, string]
+	clock *reference.Clock
+	reg   *reference.Registry[string]
+	scope m.Scope
+	ttl   ttl
+	n     int
+	once  time.Time
+	grant func(string)
+}
+
+// Now returns a time set for one reading first.
+func (x *w) Now() time.Time {
+	if at := x.once; !at.IsZero() {
+		x.once = time.Time{}
+		return at
+	}
+	return x.clock.Now()
+}
+
+var ctx = context.Background()
+
+func (x *w) src(ids ...string) (out []m.Source[string]) {
+	for _, id := range ids {
+		s := m.Source[string]{ID: id, Revision: "1", Reference: id}
+		ck(x.reg.Put(x.scope, s))
+		out = append(out, s)
+	}
+	return
+}
+func (x *w) op(s string) string { x.n++; return fmt.Sprintf("%s-%d", s, x.n) }
+func (x *w) sug(payload string, sources ...string) S {
+	return S{Payload: payload, Sources: x.src(sources...), Evidence: "e", Extractor: "manual"}
+}
+func (x *w) remember(s S) P {
+	x.clock.Advance(time.Second)
+	p, err := x.e.Remember(ctx, "owner", x.scope, x.op("remember"), "support", s)
+	ck(err)
+	return p
+}
+func (x *w) accept(p P) m.Acceptance {
+	a, err := x.e.Accept(ctx, "owner", x.scope, p.ID, p.Digest, p.Revision, "support")
+	ck(err)
+	return a
+}
+func (x *w) put(id string, expected m.Version, mode m.ReconcileMode, related []m.RevisionRef, s S) {
+	p := x.remember(s)
+	_, err := x.e.Commit(ctx, "owner", x.scope, "support", m.CommitRequest{OperationID: x.op("commit"), ProposalID: p.ID, Acceptance: x.accept(p), RecordID: id, Expected: expected,
+		Reconcile: m.Reconciliation{Mode: mode, Related: related, PolicyVersion: "r", Basis: "b"}})
+	ck(err)
+}
+func (x *w) revisions(p P, last m.Version, ids ...string) {
+	for _, id := range ids {
+		for n := range last {
+			_, err := x.e.Commit(ctx, "owner", x.scope, "support", m.CommitRequest{OperationID: x.op("commit"), ProposalID: p.ID, Acceptance: x.accept(p), RecordID: id, Expected: n,
+				Reconcile: m.Reconciliation{Mode: m.Append, PolicyVersion: "r", Basis: "b"}})
+			ck(err)
+		}
+	}
+}
+
+// chained stores links between revisions of erased records after some others.
+func (x *w) chained(others int) {
+	x.put("k", 0, m.Append, nil, x.sug("k", "u"))
+	for n := range others {
+		x.put(fmt.Sprint("f", n), 0, m.Append, nil, x.sug("f", "z"))
+	}
+	x.put("x", 0, m.Append, nil, x.sug("x1", "z"))
+	x.put("b", 0, m.Append, nil, x.sug("b1", "z"))
+	x.put("a", 0, m.Append, nil, lin(x.sug("a", "z", "secret"), "k", 1))
+	x.put("b", 1, m.Append, nil, lin(x.sug("b2", "z", "secret"), "a", 1))
+	x.put("x", 1, m.Append, nil, lin(x.sug("x2", "z", "secret"), "b", 2))
+	x.forget(m.SelectSource, "z", 256)
+}
+
+// replaced stores a third revision of an input after its user.
+func (x *w) replaced(others int) {
+	x.put("k", 0, m.Append, nil, x.sug("k", "u"))
+	p := x.remember(x.sug("p", "z"))
+	x.revisions(p, 2, "c")
+	x.revisions(p, 1, "d")
+	for n := range others {
+		x.revisions(p, 1, fmt.Sprint("f", n))
+	}
+	x.put("d", 1, m.Append, nil, lin(x.sug("d2", "z", "secret"), "c", 2))
+	x.put("c", 2, m.Append, nil, lin(x.sug("c3", "z", "secret"), "k", 1))
+	x.forget(m.SelectSource, "z", 256)
+}
+
+// parallel stores two records whose third revisions have an input each and share
+// others with several revisions.
+func (x *w) parallel(others, shared int) {
+	x.put("k", 0, m.Append, nil, x.sug("k", "u"))
+	x.put("l", 0, m.Append, nil, x.sug("l", "u"))
+	p := x.remember(x.sug("p", "z"))
+	x.revisions(p, 2, "c", "d")
+	for n := range others {
+		x.revisions(p, 1, fmt.Sprint("f", n))
+	}
+	var common []m.RevisionRef
+	for n := range shared {
+		x.revisions(p, 5, fmt.Sprint("g", n))
+		common = append(common, ref(fmt.Sprint("g", n), 5)...)
+	}
+	for _, v := range [][2]string{{"c", "k"}, {"d", "l"}} {
+		s := x.sug(v[0]+"3", "z", "secret")
+		s.Lineage = append(ref(v[1], 1), common...)
+		x.put(v[0], 2, m.Append, nil, s)
+	}
+	x.forget(m.SelectSource, "z", 256)
+}
+
+func (x *w) hold(id string, expected m.Version, mode m.ReconcileMode, related []m.RevisionRef, s S) {
+	p, err := x.e.Remember(ctx, "owner", x.scope, x.op("remember"), "support", s)
+	ck(err)
+	ck(x.try(id, expected, mode, related, p))
+}
+func (x *w) chainOf(name string, from, to int) {
+	for n := from; n <= to; n++ {
+		x.hold(fmt.Sprint(name, n), 0, m.Append, nil, lin(x.sug(fmt.Sprint(name, n), "z"), fmt.Sprint(name, n-1), 1))
+	}
+}
+
+// deep needs the end of one input to exclude another. The fillers have unclear
+// inputs too, so the first search does not get to it.
+func (x *w) deep(fillers int) {
+	const c, M, e = "c2", "M3", "e10"
+	tick := func() { x.clock.Advance(time.Second) }
+	for _, id := range []string{"k", "l", "s1", "s2", "s3", "s4", "s5", "s6"} {
+		x.put(id, 0, m.Append, nil, x.sug(id, "u"))
+	}
+	x.put("j", 0, m.Append, nil, x.sug("j", "z"))
+	x.put("y", 0, m.Append, nil, lin(x.sug("y1", "z"), "k", 1))
+	if fillers > 0 {
+		x.put("g", 0, m.Append, nil, x.sug("g1", "z"))
+		x.put("g", 1, m.Append, nil, x.sug("g2", "z"))
+		for n := range fillers {
+			f := fmt.Sprint("f", n)
+			x.put(f, 0, m.Append, nil, lin(x.sug(f, "z"), "g", 2))
+		}
+	}
+	tick()
+	x.hold("v1", 0, m.Supersede, ref("s1", 1), x.sug("v1", "z"))
+	x.hold(c, 0, m.Supersede, ref("s2", 1), lin(x.sug("c1", "z", "secret"), "j", 1))
+	x.chainOf("v", 2, 5)
+	x.put("n", 0, m.Supersede, ref("s3", 1), lin(x.sug("n", "z"), c, 1))
+	tick()
+	x.hold("u1", 0, m.Supersede, ref("s4", 1), x.sug("u1", "z"))
+	x.hold(e, 0, m.Append, nil, lin(x.sug("e1", "z"), c, 1))
+	x.hold("s7", 0, m.Append, ref(e, 1), x.sug("s7", "u"))
+	x.chainOf("u", 2, 5)
+	x.put("kk", 0, m.Supersede, ref("k", 1), x.sug("k2", "u"))
+	tick()
+	x.hold("w1", 0, m.Supersede, ref("s5", 1), x.sug("w1", "z"))
+	x.hold(M, 0, m.Supersede, ref("s6", 1), lin(x.sug("m", "z"), e, 1))
+	x.chainOf("w", 2, 5)
+	x.put(e, 1, m.Append, nil, lin(x.sug("e2", "z"), "w5", 1))
+	x.put(c, 1, m.Append, nil, lin(x.sug("c2", "z"), "u5", 1))
+	x.put("y", 1, m.Append, nil, lin(x.sug("y2", "z"), "v5", 1))
+	x.forget(m.SelectSource, "z", 256)
+}
+
+func (x *w) commit(id string, p P) {
+	_, err := x.e.Commit(ctx, "owner", x.scope, "support", m.CommitRequest{OperationID: x.op("commit"), ProposalID: p.ID, Acceptance: x.accept(p), RecordID: id,
+		Reconcile: m.Reconciliation{Mode: m.Append, PolicyVersion: "r", Basis: "b"}})
+	ck(err)
+}
+func (x *w) forget(kind m.SelectorKind, id string, limit int) (last m.PurgeReceipt) {
+	req := m.ForgetRequest{OperationID: x.op("forget"), Selector: m.Selector{Kind: kind, ID: id}, PolicyVersion: "v1", Reason: "r", Limit: limit, MaxBytes: 1 << 20}
+	for range 20000 {
+		r, err := x.e.Forget(ctx, "owner", x.scope, "support", req)
+		ck(err)
+		if r.State == m.PurgeComplete {
+			return r
+		}
+	}
+	panic("forget")
+}
+func (x *w) sweep(limit int) {
+	op := x.op("sweep")
+	for range 20000 {
+		r, err := x.e.Sweep(ctx, "owner", x.scope, "support", m.SweepRequest{OperationID: op, Limit: limit, MaxBytes: 1 << 20})
+		ck(err)
+		if r.Complete {
+			return
+		}
+	}
+	panic("sweep")
+}
+func ref(id string, n m.Version) []m.RevisionRef { return []m.RevisionRef{{RecordID: id, Revision: n}} }
+
+var cases map[string]func(*w)
+
+func init() {
+	cases = map[string]func(*w){
+		"conflict": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Conflict, ref("a", 1), x.sug("b", "t"))
+		},
+		"conflict_then_supersede": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Conflict, ref("a", 1), x.sug("b", "t"))
+			x.put("c", 0, m.Supersede, []m.RevisionRef{{RecordID: "a", Revision: 1}, {RecordID: "b", Revision: 1}}, x.sug("c", "u"))
+		},
+		"conflict_twice": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Conflict, ref("a", 1), x.sug("b", "t"))
+			x.put("c", 0, m.Conflict, ref("a", 1), x.sug("c", "u"))
+		},
+		"self_conflict": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("a", 1, m.Conflict, ref("a", 1), x.sug("b", "t"))
+		},
+		"append_revision": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("a", 1, m.Append, nil, x.sug("b", "s"))
+		},
+		"append_related": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Append, ref("a", 1), x.sug("b", "t"))
+		},
+		"duplicate": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Duplicate, ref("a", 1), x.sug("b", "t"))
+		},
+		"superseded_revised": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Supersede, ref("a", 1), x.sug("b", "t"))
+			x.put("a", 1, m.Append, nil, x.sug("c", "s"))
+		},
+		"lineage_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			s := x.sug("b", "t")
+			s.Lineage = ref("a", 1)
+			x.put("b", 0, m.Append, nil, s)
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.forget(m.SelectSource, "s", 1)
+		},
+		"multi_source_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s", "t"))
+			x.put("a", 1, m.Supersede, ref("a", 1), x.sug("b", "t"))
+			x.forget(m.SelectSource, "s", 3)
+		},
+		"supersede_other_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Supersede, ref("a", 1), x.sug("b", "t"))
+			x.forget(m.SelectSource, "t", 256)
+		},
+		"conflict_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Conflict, ref("a", 1), x.sug("b", "t"))
+			x.forget(m.SelectRecord, "b", 256)
+		},
+		"supersede_old_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Supersede, ref("a", 1), x.sug("b", "t"))
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"duplicate_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Duplicate, ref("a", 1), x.sug("b", "t"))
+			x.forget(m.SelectRecord, "b", 256)
+		},
+		"related_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Append, ref("a", 1), x.sug("b", "t"))
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"record_forget_many": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("a", 1, m.Supersede, ref("a", 1), x.sug("b", "s"))
+			x.put("a", 2, m.Append, nil, x.sug("c", "s"))
+			x.forget(m.SelectRecord, "a", 1)
+		},
+		"forget_twice": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.forget(m.SelectRecord, "a", 256)
+			x.forget(m.SelectRecord, "a", 256)
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"forget_missing": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.forget(m.SelectSource, "none", 256)
+			x.forget(m.SelectRecord, "none", 256)
+		},
+		"forget_scope": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Append, nil, x.sug("b", "t"))
+			x.forget(m.SelectScope, "", 2)
+		},
+		"forget_subject": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.forget(m.SelectSubject, x.scope.Subject, 256)
+		},
+		"forget_pending": func(x *w) {
+			x.accept(x.remember(x.sug("p", "s")))
+			x.put("a", 0, m.Append, nil, x.sug("a", "t"))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"forget_revised_pending": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			_, err := x.e.Revise(ctx, "owner", x.scope, x.op("revise"), p.ID, p.Revision, "support", x.sug("q", "t"))
+			ck(err)
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"reintroduce": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			r := x.forget(m.SelectSource, "s", 256)
+			_, err := x.e.Reintroduce(ctx, "owner", x.scope, "support", m.ReintroductionRequest{OperationID: x.op("re"), Selector: r.Batch.Selector, ExpectedEpoch: r.Batch.Epoch, PolicyVersion: "v1"})
+			ck(err)
+			x.put("b", 0, m.Append, nil, x.sug("b", "s"))
+		},
+		"reintroduce_forget": func(x *w) {
+			cases["reintroduce"](x)
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"revise": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			x.accept(p)
+			q, err := x.e.Revise(ctx, "owner", x.scope, x.op("revise"), p.ID, p.Revision, "support", x.sug("q", "t"))
+			ck(err)
+			x.accept(q)
+		},
+		"revise_reject": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			x.accept(p)
+			q, err := x.e.Revise(ctx, "owner", x.scope, x.op("revise"), p.ID, p.Revision, "support", x.sug("q", "t"))
+			ck(err)
+			ck(x.e.Reject(ctx, "owner", x.scope, q.ID, q.Digest, "support"))
+		},
+		"accept_reject": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			x.accept(p)
+			ck(x.e.Reject(ctx, "owner", x.scope, p.ID, p.Digest, "support"))
+		},
+		"one_proposal_two_commits": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			a := x.accept(p)
+			for _, id := range []string{"a", "b"} {
+				_, err := x.e.Commit(ctx, "owner", x.scope, "support", m.CommitRequest{OperationID: x.op("commit"), ProposalID: p.ID, Acceptance: a, RecordID: id, Reconcile: m.Reconciliation{Mode: m.Append, PolicyVersion: "r", Basis: "b"}})
+				ck(err)
+			}
+		},
+		"revise_after_commit": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			_, err := x.e.Commit(ctx, "owner", x.scope, "support", m.CommitRequest{OperationID: x.op("commit"), ProposalID: p.ID, Acceptance: x.accept(p), RecordID: "a", Reconcile: m.Reconciliation{Mode: m.Append, PolicyVersion: "r", Basis: "b"}})
+			ck(err)
+			_, err = x.e.Revise(ctx, "owner", x.scope, x.op("revise"), p.ID, p.Revision, "support", x.sug("q", "t"))
+			ck(err)
+		},
+		"extract": func(x *w) {
+			_, err := m.Extract(ctx, x.e, "owner", x.scope, m.ExtractionJob{OperationID: "x", ProviderVersion: "v", Purpose: "support"}, "in", m.JSONCodec[string]{},
+				reference.ExtractorFunc[string, string, string](func(context.Context, string) ([]S, error) { return []S{x.sug("a", "s"), x.sug("b", "t")}, nil }))
+			ck(err)
+		},
+		"sweep_proposal": func(x *w) {
+			s := x.sug("p", "s")
+			s.ExpiresAt = x.clock.Now().Add(time.Hour)
+			x.accept(x.remember(s))
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(1)
+		},
+		"sweep_committed_proposal": func(x *w) {
+			s := x.sug("p", "s")
+			s.ExpiresAt = x.clock.Now().Add(time.Hour)
+			x.put("a", 0, m.Append, nil, s)
+			x.put("b", 0, m.Append, nil, x.sug("b", "t"))
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+		},
+		"sweep_record": func(x *w) {
+			x.ttl.at["old"] = x.clock.Now().Add(time.Hour)
+			x.put("a", 0, m.Append, nil, x.sug("old", "s"))
+			x.put("b", 0, m.Append, nil, x.sug("b", "t"))
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(2)
+		},
+		"sweep_old_revision": func(x *w) {
+			x.ttl.at["old"] = x.clock.Now().Add(time.Hour)
+			x.put("a", 0, m.Append, nil, x.sug("old", "s"))
+			x.put("a", 1, m.Supersede, ref("a", 1), x.sug("b", "t"))
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+		},
+		"sweep_dependents": func(x *w) {
+			x.ttl.at["old"] = x.clock.Now().Add(time.Hour)
+			x.put("a", 0, m.Append, nil, x.sug("old", "s"))
+			s := x.sug("b", "t")
+			s.Lineage = ref("a", 1)
+			x.put("b", 0, m.Append, nil, s)
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+		},
+		"sweep_empty_twice": func(x *w) { x.put("a", 0, m.Append, nil, x.sug("a", "s")); x.sweep(256); x.sweep(1) },
+		"frozen_clock": func(x *w) {
+			p, q := x.remember(x.sug("a", "s")), x.remember(x.sug("b", "s"))
+			for j, v := range []P{p, q} {
+				_, err := x.e.Commit(ctx, "owner", x.scope, "support", m.CommitRequest{OperationID: x.op("commit"), ProposalID: v.ID, Acceptance: x.accept(v), RecordID: "a", Expected: m.Version(j), Reconcile: m.Reconciliation{Mode: m.Append, PolicyVersion: "r", Basis: "b"}})
+				ck(err)
+			}
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"many_records": func(x *w) {
+			for j := range 40 {
+				x.put(fmt.Sprint("r", j), 0, m.Append, nil, x.sug(fmt.Sprint(j), "s"))
+			}
+			x.forget(m.SelectSource, "s", 7)
+		},
+		"shared_forget": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			x.commit("a", p)
+			q, err := x.e.Revise(ctx, "owner", x.scope, x.op("revise"), p.ID, p.Revision, "support", x.sug("q", "t"))
+			ck(err)
+			x.commit("b", q)
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"only_proposal": func(x *w) { x.remember(x.sug("p", "s")) },
+		"sweep_own": func(x *w) {
+			x.old("a")
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+			x.put("c", 0, m.Append, nil, x.sug("c", "t"))
+			x.remember(x.sug("p", "q"))
+		},
+		"sweep_own_readmit": func(x *w) {
+			x.old("a")
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			r := x.forget(m.SelectSource, "none", 256)
+			x.reintroduce(r)
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+		},
+		"sweep_own_two": func(x *w) {
+			x.old("a")
+			x.old("b")
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+		},
+		"sweep_then_records": func(x *w) {
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.sweep(256)
+			for j := range 6 {
+				x.put(fmt.Sprint("a", j), 0, m.Append, nil, x.sug("a", "s"))
+			}
+		},
+		"revise_cycle": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			q, err := x.e.Revise(ctx, "owner", x.scope, x.op("revise"), p.ID, p.Revision, "support", x.sug("q", "t"))
+			ck(err)
+			x.commit("x", q)
+		},
+		"extract_cycle": func(x *w) {
+			ps := x.extract("ex", x.sug("a", "s"), x.sug("b", "t"))
+			x.commit("x", ps[0])
+		},
+		"extract_many": func(x *w) {
+			for j := range 2 {
+				var ss []S
+				for k := range 200 {
+					ss = append(ss, x.sug(fmt.Sprint(j, k), "s"))
+				}
+				x.extract(fmt.Sprint("ex", j), ss...)
+			}
+		},
+		"seen_input": func(x *w) {
+			x.put("b", 0, m.Append, nil, x.sug("b", "s"))
+			x.put("c", 0, m.Append, ref("b", 1), x.sug("c", "t"))
+			x.put("a", 0, m.Append, nil, x.sug("a", "u"))
+			x.forget(m.SelectRecord, "b", 256)
+		},
+		"source_and_lineage": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			s := x.sug("b", "s")
+			s.Lineage = ref("a", 1)
+			x.put("b", 0, m.Append, nil, s)
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"unseen_decision": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Append, nil, x.sug("b", "t"))
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"partial_then_sweep": func(x *w) {
+			x.old("a")
+			for j := range 7 {
+				x.put(fmt.Sprint("r", j), 0, m.Append, nil, x.sug(fmt.Sprint(j), "s"))
+			}
+			x.clock.Advance(2 * time.Hour)
+			for range 5 {
+				x.step("F", m.SelectSource, "s", 1)
+			}
+			x.sweep(3)
+			for x.step("F", m.SelectSource, "s", 1).State != m.PurgeComplete {
+			}
+			x.put("n", 0, m.Append, nil, x.sug("n", "t"))
+		},
+		"clock_ahead_commit": func(x *w) {
+			x.clock.Set(time.Date(2130, 1, 1, 0, 0, 0, 0, time.UTC))
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.clock.Set(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
+			x.put("b", 0, m.Append, nil, x.sug("b", "t"))
+		},
+		"clock_ahead_remember": func(x *w) {
+			x.clock.Set(time.Date(2130, 1, 1, 0, 0, 0, 0, time.UTC))
+			p := x.remember(x.sug("a", "s"))
+			x.clock.Set(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
+			x.commit("a", p)
+		},
+		"clock_ahead_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.clock.Set(time.Date(2130, 1, 1, 0, 0, 0, 0, time.UTC))
+			x.forget(m.SelectSource, "s", 1)
+			x.clock.Set(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
+		},
+		"clock_ahead_sweep": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.clock.Set(time.Date(2130, 1, 1, 0, 0, 0, 0, time.UTC))
+			x.sweep(5)
+			x.clock.Set(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
+		},
+		"clock_back_in_remember": func(x *w) {
+			s := x.sug("a", "s")
+			s.ExpiresAt = x.clock.Now().Add(-time.Second)
+			x.once = x.clock.Now()
+			x.clock.Set(x.once.Add(-time.Minute))
+			x.remember(s)
+		},
+		"swept_after_scope": func(x *w) {
+			x.remember(x.sug("p", "s"))
+			x.forget(m.SelectScope, "", 256)
+			x.sweep(256)
+		},
+		"forget_after_scope": func(x *w) {
+			x.remember(x.sug("p", "s"))
+			x.forget(m.SelectScope, "", 256)
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"extract_then_forget": func(x *w) {
+			x.forget(m.SelectSource, "none", 256)
+			x.extract("ex", x.sug("p", "s"), x.sug("q", "t"))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"extract_after_sweep": func(x *w) {
+			x.sweep(256)
+			x.extract("ex", x.sug("p", "s"), x.sug("q", "t"))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"superseded_input": func(x *w) {
+			x.put("b", 0, m.Append, nil, x.sug("b", "s"))
+			x.put("c", 0, m.Supersede, ref("b", 1), x.sug("c", "t"))
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.put("a", 0, m.Supersede, ref("z", 1), x.sug("a", "v"))
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"conflicted_input": func(x *w) {
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.put("b", 0, m.Conflict, ref("z", 1), x.sug("b", "s"))
+			x.put("a", 0, m.Append, nil, x.sug("a", "v"))
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"conflicted_erased": func(x *w) {
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.put("a", 0, m.Conflict, ref("z", 1), x.sug("a", "s"))
+			x.put("d", 0, m.Append, nil, x.sug("d", "t"))
+			x.forget(m.SelectRecord, "d", 256)
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"shared_erased": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			x.commit("x", p)
+			x.commit("y", p)
+			x.forget(m.SelectRecord, "y", 256)
+		},
+		"sweep_own_conflict": func(x *w) {
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.old("a")
+			x.ttl.at["oldb"] = x.clock.Now().Add(time.Hour)
+			x.put("b", 0, m.Conflict, ref("z", 1), x.sug("oldb", "sb"))
+			x.clock.Advance(2 * time.Hour)
+			x.sweepSteps("S", 1, time.Minute)
+		},
+		"sweep_shared": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			x.commit("x", p)
+			x.commit("y", p)
+			x.sweep(256)
+			x.forget(m.SelectRecord, "y", 256)
+		},
+		"erased_after_erased": func(x *w) {
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.forget(m.SelectRecord, "a", 256)
+			x.put("b", 0, m.Supersede, ref("z", 1), x.sug("b", "t"))
+			x.forget(m.SelectRecord, "b", 256)
+		},
+		"sweep_then_revise": func(x *w) {
+			x.sweep(256)
+			p := x.remember(x.sug("p", "s"))
+			x.commit("x", p)
+			x.commit("y", x.revise(p, x.sug("q", "t")))
+			x.forget(m.SelectRecord, "y", 256)
+		},
+		"sweep_then_forget": func(x *w) {
+			x.remember(x.sug("p", "s"))
+			x.sweep(256)
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"commit_before_revise": func(x *w) {
+			x.put("b", 0, m.Append, nil, x.sug("b", "s"))
+			p := x.remember(x.sug("p", "t"))
+			x.put("c", 0, m.Supersede, ref("b", 1), x.sug("c", "u"))
+			x.commit("x", p)
+			x.revise(p, x.sug("q", "v"))
+		},
+		"conflict_then_append": func(x *w) {
+			x.put("z", 0, m.Append, nil, x.sug("z1", "s"))
+			x.put("a", 0, m.Conflict, ref("z", 1), x.sug("a", "t"))
+			x.clock.Advance(time.Minute)
+			x.put("z", 1, m.Append, nil, x.sug("z2", "u"))
+			x.clock.Advance(time.Minute)
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"sweep_twice_expired": func(x *w) {
+			x.old("a")
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+			x.sweep(256)
+		},
+		"duplicate_shared": func(x *w) {
+			x.put("b", 0, m.Append, nil, x.sug("b", "q"))
+			p := x.remember(x.sug("p", "s"))
+			x.commit("x", p)
+			_, err := x.e.Commit(ctx, "owner", x.scope, "support", m.CommitRequest{OperationID: x.op("commit"), ProposalID: p.ID, Acceptance: x.accept(p), RecordID: "y", Expected: 0, Reconcile: m.Reconciliation{Mode: m.Duplicate, Related: ref("b", 1), PolicyVersion: "r", Basis: "b"}})
+			ck(err)
+			x.forget(m.SelectRecord, "y", 256)
+		},
+		"revised_input_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			s := x.sug("b", "t")
+			s.Lineage = ref("a", 1)
+			x.put("b", 0, m.Append, nil, s)
+			x.put("a", 1, m.Append, nil, x.sug("a2", "u"))
+			x.forget(m.SelectSubject, x.scope.Subject, 256)
+		},
+		"unseen_pair": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Append, nil, x.sug("b", "t"))
+			x.forget(m.SelectScope, "", 256)
+		},
+		"compared_input": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("x", 0, m.Append, ref("a", 1), lin(x.sug("x", "t"), "a", 1))
+		},
+		"compared_source": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("y", 0, m.Append, nil, lin(x.sug("y", "t"), "a", 1))
+			x.put("x", 0, m.Append, ref("a", 1), lin(x.sug("x", "u"), "y", 1))
+		},
+		"supersede_forget": func(x *w) {
+			x.put("z", 0, m.Append, nil, x.sug("z", "s"))
+			x.put("a", 0, m.Supersede, ref("z", 1), x.sug("a", "t"))
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"forget_then_many": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.forget(m.SelectRecord, "a", 1)
+			for j := range 40 {
+				x.put(fmt.Sprint("r", j), 0, m.Append, nil, x.sug(fmt.Sprint(j), "t"))
+			}
+		},
+		"sweep_then_conflict": func(x *w) {
+			x.sweep(1)
+			x.put("z", 0, m.Append, nil, x.sug("z", "s"))
+			x.put("a", 0, m.Conflict, ref("z", 1), x.sug("a", "t"))
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"sweep_kept_revision": func(x *w) {
+			p := x.remember(x.sug("p1", "s"))
+			x.commit("x", x.revise(p, x.sug("p2", "t")))
+			x.sweep(256)
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"sweep_kept_twice": func(x *w) {
+			p := x.remember(x.sug("p1", "s"))
+			x.commit("x", x.revise(p, x.sug("p2", "t")))
+			x.sweep(256)
+			x.sweep(256)
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"own_supersede_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("a", 1, m.Supersede, ref("a", 1), x.sug("a2", "s"))
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"revised_conflict": func(x *w) {
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			p := x.remember(x.sug("p1", "s"))
+			x.commit("x1", p)
+			q := x.revise(p, x.sug("p2", "t"))
+			x.commit("x2", q)
+			ck(x.try("y", 0, m.Conflict, ref("z", 1), q))
+			x.forget(m.SelectRecord, "y", 256)
+		},
+		"revised_after_epoch": func(x *w) {
+			p := x.remember(x.sug("p1", "s"))
+			x.commit("x", p)
+			x.forget(m.SelectSource, "none", 256)
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			ck(x.try("y", 0, m.Conflict, ref("z", 1), x.revise(p, x.sug("p1", "s"))))
+			x.forget(m.SelectRecord, "y", 256)
+		},
+		"slowest_cleanup":        func(x *w) { x.put("a", 0, m.Append, nil, x.sug("a", "s")); x.forget(m.SelectRecord, "a", 1) },
+		"sweep_read_then_forget": func(x *w) { x.remember(x.sug("p", "s")); x.sweep(256); x.forget(m.SelectSource, "s", 256) },
+		"sweep_expired_twice": func(x *w) {
+			s := x.sug("p", "s")
+			s.ExpiresAt = x.clock.Now().Add(time.Hour)
+			x.remember(s)
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+			x.sweep(256)
+		},
+		"sweep_between_commits": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.sweep(256)
+			p, err := x.e.Remember(ctx, "owner", x.scope, x.op("remember"), "support", x.sug("b", "t"))
+			ck(err)
+			x.commit("b", p)
+		},
+		"no_time_for_commit": func(x *w) {
+			p := x.remember(x.sug("z", "u"))
+			x.commit("z", p)
+			q, err := x.e.Remember(ctx, "owner", x.scope, x.op("remember"), "support", lin(x.sug("a", "s"), "z", 1))
+			ck(err)
+			x.commit("a", q)
+			_, err = x.e.Forget(ctx, "owner", x.scope, "support", m.ForgetRequest{OperationID: x.op("forget"), Selector: m.Selector{Kind: m.SelectRecord, ID: "a"}, PolicyVersion: "v1", Reason: "r", Limit: 256, MaxBytes: 1 << 20})
+			ck(err)
+		},
+		"two_sweeps_two_proposals": func(x *w) {
+			p, q := x.sug("p1", "s"), x.sug("q", "t")
+			p.ExpiresAt, q.ExpiresAt = x.clock.Now().Add(4*time.Hour), x.clock.Now().Add(time.Hour)
+			x.remember(q)
+			kept := x.remember(p)
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+			x.revise(kept, x.sug("p2", "s"))
+			x.clock.Advance(4 * time.Hour)
+			x.sweep(256)
+		},
+		"one_decider_two_revisions": func(x *w) {
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.put("a", 0, m.Append, nil, x.sug("a1", "s"))
+			x.put("a", 1, m.Append, nil, x.sug("a2", "s"))
+			x.put("c", 0, m.Conflict, ref("a", 2), x.sug("c", "s"))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"decided_after_closing": func(x *w) {
+			x.put("z1", 0, m.Append, nil, x.sug("z1", "u"))
+			x.put("z2", 0, m.Append, nil, x.sug("z2", "u"))
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("c", 0, m.Supersede, append(ref("z1", 1), ref("a", 1)...), x.sug("c", "s"))
+			x.put("d", 0, m.Conflict, ref("z2", 1), x.sug("d", "s"))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"input_of_an_input": func(x *w) {
+			x.put("c", 0, m.Append, nil, x.sug("c", "s"))
+			x.put("b", 0, m.Append, nil, lin(x.sug("b", "t"), "c", 1))
+			x.put("a", 0, m.Append, nil, lin(x.sug("a", "v"), "b", 1))
+			x.forget(m.SelectRecord, "c", 256)
+		},
+		"sweep_before_everything": func(x *w) {
+			x.sweep(256)
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.put("a", 0, m.Append, nil, lin(x.sug("a", "s"), "z", 1))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"cleanup_before_everything": func(x *w) {
+			x.forget(m.SelectSource, "none", 1)
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.put("a", 0, m.Append, nil, lin(x.sug("a", "s"), "z", 1))
+			x.put("b", 0, m.Append, nil, lin(x.sug("b", "s"), "z", 1))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"conflict_then_input": func(x *w) {
+			x.put("c", 0, m.Append, nil, x.sug("c", "s"))
+			x.put("a", 0, m.Supersede, ref("c", 1), x.sug("a", "s"))
+			x.put("b", 0, m.Append, nil, lin(x.sug("b", "s"), "a", 1))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"closed_deep_input": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("c", 0, m.Supersede, ref("a", 1), x.sug("c", "s"))
+			x.put("b", 0, m.Append, nil, lin(x.sug("b", "s"), "c", 1))
+			x.put("d", 0, m.Append, nil, lin(x.sug("d", "s"), "b", 1))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"two_policies_one_revision": func(x *w) {
+			p := x.remember(x.sug("p1", "s"))
+			x.commit("z", p)
+			x.grant("v2")
+			x.commit("y", p)
+			x.commit("a", x.revise(p, x.sug("p2", "t")))
+			x.forget(m.SelectSource, "t", 256)
+		},
+		"extract_after_input": func(x *w) {
+			x.put("y", 0, m.Append, nil, x.sug("y", "k"))
+			x.clock.Advance(time.Minute)
+			x.put("z", 0, m.Append, nil, x.sug("z", "k"))
+			x.clock.Advance(time.Minute)
+			ps := x.extract("ex", lin(x.sug("kept", "k"), "z", 1), x.sug("gone", "s"))
+			ck(x.try("a", 0, m.Conflict, ref("y", 1), ps[1]))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"forget_of_another_source": func(x *w) {
+			x.put("x", 0, m.Append, nil, x.sug("x", "t"))
+			x.forget(m.SelectSource, "none", 256)
+			x.forget(m.SelectRecord, "x", 256)
+		},
+		"withdrawn_then_lifted": func(x *w) {
+			r := x.forget(m.SelectSource, "s", 256)
+			x.sweep(256)
+			r.Batch.Epoch++
+			x.reintroduce(r)
+			x.put("x", 0, m.Append, nil, x.sug("x", "s"))
+			x.forget(m.SelectRecord, "x", 256)
+		},
+		"scope_then_lifted": func(x *w) {
+			r := x.forget(m.SelectScope, "", 256)
+			x.sweep(256)
+			r.Batch.Epoch++
+			x.reintroduce(r)
+			x.put("x", 0, m.Append, nil, x.sug("x", "s"))
+			x.forget(m.SelectRecord, "x", 256)
+		},
+		"dependent_before_expired": func(x *w) {
+			x.old("b")
+			x.put("a", 0, m.Append, nil, lin(x.sug("a", "t"), "b", 1))
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+		},
+		"dependents_before_expired": func(x *w) {
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.old("b")
+			x.put("a", 0, m.Append, nil, lin(x.sug("a", "t"), "b", 1))
+			x.put("c", 0, m.Append, nil, lin(x.sug("c", "t"), "b", 1))
+			x.put("c", 1, m.Append, nil, lin(x.sug("c2", "t"), "b", 1))
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+		},
+		"many_dependents_before_expired": func(x *w) {
+			x.old("b")
+			x.put("a", 0, m.Append, nil, lin(x.sug("a", "t"), "b", 1))
+			for n := range m.Version(16) {
+				x.put("a", n+1, m.Append, nil, lin(x.sug("a", "t"), "b", 1))
+			}
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+		},
+		"extract_two_conflicts": func(x *w) {
+			x.put("y", 0, m.Append, nil, x.sug("y", "u"))
+			x.put("v", 0, m.Append, nil, x.sug("v", "u"))
+			x.clock.Advance(time.Hour)
+			x.put("j", 0, m.Append, nil, x.sug("j", "u"))
+			x.clock.Advance(time.Hour)
+			ps := x.extract("ex", x.sug("p", "s"), lin(x.sug("q", "s"), "j", 1))
+			x.clock.Advance(time.Minute)
+			ck(x.try("a", 0, m.Conflict, ref("y", 1), ps[0]))
+			x.clock.Advance(time.Minute)
+			ck(x.try("b", 0, m.Conflict, ref("v", 1), ps[1]))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"extract_kept_and_erased": func(x *w) {
+			x.put("y", 0, m.Append, nil, x.sug("y", "u"))
+			x.put("i", 0, m.Append, nil, x.sug("i", "u"))
+			x.clock.Advance(time.Minute)
+			x.put("k", 0, m.Append, nil, x.sug("k", "u"))
+			x.clock.Advance(time.Hour)
+			ps := x.extract("ex", lin(x.sug("q", "u"), "i", 1), lin(x.sug("p", "s"), "k", 1))
+			x.clock.Advance(time.Hour)
+			x.put("n", 0, m.Supersede, ref("i", 1), x.sug("n", "u"))
+			x.clock.Advance(time.Hour)
+			ck(x.try("a", 0, m.Conflict, ref("y", 1), ps[1]))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"extract_before_replacement": func(x *w) {
+			x.put("i", 0, m.Append, nil, x.sug("i", "u"))
+			x.extract("ex", lin(x.sug("q", "u"), "i", 1), x.sug("p0", "u"))
+			x.put("j", 0, m.Supersede, ref("i", 1), x.sug("j", "u"))
+			x.put("r", 0, m.Append, nil, lin(x.sug("r", "s"), "j", 1))
+			x.n = 100
+			x.remember(lin(x.sug("pl", "u"), "r", 1))
+			x.forget(m.SelectRecord, "r", 256)
+		},
+		"extract_after_replacement": func(x *w) {
+			x.put("r", 0, m.Append, nil, x.sug("r", "s"))
+			x.n = 100
+			x.remember(lin(x.sug("pl", "u"), "r", 1))
+			x.put("j", 0, m.Supersede, ref("r", 1), x.sug("j", "u"))
+			x.put("i", 0, m.Append, nil, x.sug("i", "u"))
+			x.extract("ex", lin(x.sug("q", "u"), "i", 1), x.sug("p0", "u"))
+			x.forget(m.SelectRecord, "r", 256)
+		},
+		"extract_of_duplicate": func(x *w) {
+			x.put("w", 0, m.Append, nil, x.sug("w", "u"))
+			ps := x.extract("ex", x.sug("q", "u"), x.sug("p", "s"))
+			x.commit("z", ps[0])
+			ck(x.try("r", 0, m.Duplicate, ref("z", 1), ps[1]))
+			x.put("x", 0, m.Conflict, ref("w", 1), lin(x.sug("x", "s"), "r", 1))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"one_of_two_lifted": func(x *w) {
+			x.forget(m.SelectSource, "t", 256)
+			x.reintroduce(x.forget(m.SelectSource, "s", 256))
+			x.remember(x.sug("p", "s"))
+			x.forget(m.SelectSource, "s", 256)
+			x.forget(m.SelectSource, "t", 256)
+		},
+		"scope_lifted_not_source": func(x *w) {
+			x.forget(m.SelectSource, "t", 256)
+			x.reintroduce(x.forget(m.SelectScope, "", 256))
+			s := x.sug("p", "s")
+			s.ExpiresAt = x.clock.Now().Add(time.Hour)
+			x.remember(s)
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+			x.forget(m.SelectScope, "", 256)
+			x.forget(m.SelectSource, "t", 256)
+		},
+		"kept_after_lift": func(x *w) {
+			x.forget(m.SelectSource, "t", 256)
+			x.reintroduce(x.forget(m.SelectSource, "s", 256))
+			x.remember(x.sug("p", "s"))
+			x.forget(m.SelectSource, "t", 256)
+			x.remember(x.sug("q", "u"))
+			x.forget(m.SelectSource, "u", 256)
+		},
+		"proposal_between_forget_and_sweep": func(x *w) {
+			x.forget(m.SelectSource, "none", 256)
+			x.remember(x.sug("p", "u"))
+			x.sweep(256)
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.put("x", 0, m.Append, nil, lin(x.sug("x", "s"), "z", 1))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"input_replaced_before_lift": func(x *w) {
+			r := x.forget(m.SelectSource, "z", 256)
+			x.put("i", 0, m.Append, nil, x.sug("i", "u"))
+			x.remember(lin(x.sug("P", "u"), "i", 1))
+			p := x.remember(x.sug("p", "s"))
+			x.commit("keep", p)
+			ck(x.try("d", 0, m.Supersede, ref("i", 1), p))
+			x.reintroduce(r)
+			x.forget(m.SelectRecord, "d", 256)
+		},
+		"extract_input_disputed_before_lift": func(x *w) {
+			r := x.forget(m.SelectSource, "z", 256)
+			x.put("i", 0, m.Append, nil, x.sug("i", "u"))
+			x.extract("ex", lin(x.sug("P", "u"), "i", 1), x.sug("Q", "u"))
+			p := x.remember(x.sug("p", "s"))
+			x.commit("keep", p)
+			ck(x.try("d", 0, m.Conflict, ref("i", 1), p))
+			x.reintroduce(r)
+			x.forget(m.SelectRecord, "d", 256)
+		},
+		"extract_of_two_kept": func(x *w) {
+			x.put("i", 0, m.Append, nil, x.sug("i", "u"))
+			x.put("k", 0, m.Append, nil, x.sug("k", "u"))
+			x.extract("ex", lin(x.sug("P", "u"), "i", 1), lin(x.sug("Q", "u"), "k", 1))
+			x.clock.Advance(time.Minute)
+			x.put("j", 0, m.Supersede, ref("i", 1), x.sug("j", "u"))
+		},
+		"forget_with_sweep_operation": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.sweep(256)
+			x.sweepNamed("a", fmt.Sprintf("sweep-%d", x.n))
+		},
+		"forget_with_sweep_operation_repeat": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.sweep(256)
+			x.sweepNamed("a", fmt.Sprintf("sweep-%d", x.n))
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"forget_with_sweep_operation_later": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.sweep(256)
+			op := fmt.Sprintf("sweep-%d", x.n)
+			x.put("b", 0, m.Append, nil, x.sug("b", "t"))
+			x.sweepNamed("a", op)
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"two_forgets_with_sweep_operations": func(x *w) {
+			var ops []string
+			for n := range 2 {
+				id := fmt.Sprint("a", n)
+				x.put(id, 0, m.Append, nil, x.sug(id, "s"))
+				x.sweep(256)
+				ops = append(ops, fmt.Sprintf("sweep-%d", x.n))
+				x.put(fmt.Sprint("b", n), 0, m.Append, nil, x.sug("b", "t"))
+				x.sweepNamed(id, ops[n])
+			}
+			x.forget(m.SelectRecord, "a0", 256)
+			x.forget(m.SelectRecord, "a1", 256)
+		},
+		"extract_then_revise": func(x *w) {
+			ps := x.lateExtract()
+			ck(x.try("d", 0, m.Supersede, ref("v", 1), ps[1]))
+			x.forget(m.SelectRecord, "d", 256)
+		},
+		"extract_then_revise_dispute": func(x *w) {
+			ps := x.lateExtract()
+			ck(x.try("d", 0, m.Conflict, ref("v", 1), ps[1]))
+			x.sweep(256)
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"extract_then_revise_before_replaced": func(x *w) {
+			x.put("w", 0, m.Append, nil, x.sug("w", "u"))
+			x.put("i", 0, m.Append, nil, x.sug("i", "u"))
+			ps := x.extract("ex", x.sug("p", "s"), x.sug("q", "u"))
+			x.revise(ps[1], lin(x.sug("q2", "u"), "i", 1))
+			x.put("n", 0, m.Supersede, ref("i", 1), x.sug("n", "u"))
+			x.put("k", 0, m.Append, nil, x.sug("k", "u"))
+			ck(x.try("x", 0, m.Conflict, ref("w", 1), ps[0]))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		// The inputs b and c were never active together. There are too many erased
+		// rows for the search of a common order.
+		"inputs_apart_of_many": func(x *w) {
+			x.put("w", 0, m.Append, nil, x.sug("w1", "u"))
+			x.put("d", 0, m.Append, nil, x.sug("d", "u"))
+			x.put("b", 0, m.Append, nil, lin(x.sug("b", "u"), "w", 1))
+			s := x.sug("z", "z")
+			s.Lineage = append(ref("b", 1), ref("d", 1)...)
+			x.put("z", 0, m.Append, nil, s)
+			x.put("w", 1, m.Supersede, ref("w", 1), x.sug("w2", "u"))
+			x.put("c", 0, m.Append, nil, lin(x.sug("c", "u"), "w", 2))
+			for n := range 20 {
+				x.put(fmt.Sprint("f", n), 0, m.Append, nil, x.sug("f", "s"))
+			}
+			x.forget(m.SelectRecord, "z", 256)
+			x.forget(m.SelectSource, "s", 256)
+		},
+		// No revision of a was active when p was stored: its last one lost its input.
+		"input_between_ends_of_many": func(x *w) {
+			x.put("l", 0, m.Append, nil, x.sug("l1", "u"))
+			x.put("q", 0, m.Append, nil, x.sug("q", "u"))
+			x.put("k", 0, m.Append, nil, x.sug("k", "u"))
+			x.put("a", 0, m.Append, nil, x.sug("a1", "z"))
+			x.put("a", 1, m.Append, nil, x.sug("a2", "z"))
+			x.put("a", 2, m.Append, nil, lin(x.sug("a3", "z"), "l", 1))
+			x.put("m", 0, m.Supersede, ref("l", 1), x.sug("m", "u"))
+			x.put("p", 0, m.Supersede, ref("q", 1), lin(x.sug("p", "z", "secret"), "k", 1))
+			for n := range 20 {
+				x.put(fmt.Sprint("f", n), 0, m.Append, nil, x.sug("f", "z"))
+			}
+			x.forget(m.SelectSource, "z", 256)
+		},
+		// The input of c had ended before r was stored.
+		"decided_after_input_of_many": func(x *w) {
+			x.put("l", 0, m.Append, nil, x.sug("l1", "u"))
+			x.put("q", 0, m.Append, nil, x.sug("q", "u"))
+			for n := range 20 {
+				x.put(fmt.Sprint("f", n), 0, m.Append, nil, x.sug("f", "y"))
+			}
+			x.forget(m.SelectSource, "y", 256)
+			x.put("c", 0, m.Append, nil, lin(x.sug("c", "z"), "l", 1))
+			x.put("m", 0, m.Supersede, ref("l", 1), x.sug("m", "u"))
+			x.put("r", 0, m.Supersede, ref("q", 1), x.sug("r", "z"))
+			x.forget(m.SelectSource, "z", 256)
+		},
+		"chained":          func(x *w) { x.chained(0) },
+		"chained_of_many":  func(x *w) { x.chained(20) },
+		"replaced":         func(x *w) { x.replaced(0) },
+		"replaced_of_many": func(x *w) { x.replaced(20) },
+		"parallel":         func(x *w) { x.parallel(0, 0) },
+		"parallel_of_many": func(x *w) { x.parallel(20, 0) },
+		"parallel_shared":  func(x *w) { x.parallel(0, 100) },
+		"deep":             func(x *w) { x.deep(0) },
+		"deep_of_many":     func(x *w) { x.deep(12) },
+		"many_approvals": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			for k := range 256 {
+				x.grant([]string{"v1", "v2"}[k%2])
+				x.commit(fmt.Sprintf("k%03d", k), p)
+			}
+			x.commit("x", x.revise(p, x.sug("q", "u")))
+			x.forget(m.SelectRecord, "x", 256)
+		},
+		"extract_then_revise_kept": func(x *w) { x.lateExtract() },
+		"pair_after_sweep": func(x *w) {
+			x.sweep(256)
+			x.extract("ex", x.sug("p", "s"), x.sug("q", "s"))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"duplicate_of_kept": func(x *w) {
+			p := x.remember(x.sug("p", "u"))
+			x.commit("z", p)
+			x.put("r", 0, m.Append, nil, x.sug("r", "r"))
+			x.put("m1", 0, m.Append, ref("r", 1), x.sug("m1", "u"))
+			x.put("m2", 0, m.Append, nil, x.sug("m2", "u"))
+			x.put("a", 0, m.Append, nil, lin(x.sug("a", "w"), "m2", 1))
+			ck(x.try("y", 0, m.Duplicate, ref("r", 1), p))
+			x.forget(m.SelectRecord, "r", 256)
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"proposal_before_record": func(x *w) {
+			p := x.sug("p", "s")
+			p.ExpiresAt = x.clock.Now().Add(2 * time.Hour)
+			x.remember(p)
+			x.sweep(256)
+			x.put("r", 0, m.Append, nil, x.sug("r", "r"))
+			x.forget(m.SelectRecord, "r", 256)
+			x.clock.Advance(3 * time.Hour)
+			x.sweep(256)
+		},
+		"two_proposals_two_inputs": func(x *w) {
+			for _, id := range []string{"i", "j", "w1", "w2"} {
+				x.put(id, 0, m.Append, nil, x.sug(id, "u"))
+			}
+			x.put("x1", 0, m.Conflict, ref("w1", 1), lin(x.sug("x", "s"), "i", 1))
+			x.put("x2", 0, m.Conflict, ref("w2", 1), lin(x.sug("x", "s"), "j", 1))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"extract_two_forgets": func(x *w) {
+			x.extract("ex", x.sug("gone", "s"), x.sug("kept", "u"))
+			x.forget(m.SelectSource, "s", 256)
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"sweep_read_pair": func(x *w) {
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.put("b", 0, m.Conflict, ref("z", 1), x.sug("b", "s"))
+			x.sweep(256)
+			x.forget(m.SelectRecord, "b", 256)
+		},
+		"sweep_read_input": func(x *w) {
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Conflict, ref("z", 1), lin(x.sug("b", "t"), "a", 1))
+			x.put("y", 0, m.Append, nil, x.sug("y", "u"))
+			x.sweep(256)
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"superseded_by_erased": func(x *w) {
+			x.put("z1", 0, m.Append, nil, x.sug("z1", "u"))
+			x.put("z2", 0, m.Append, nil, x.sug("z2", "u"))
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Supersede, append(ref("z1", 1), ref("a", 1)...), x.sug("b", "s"))
+			x.put("c", 0, m.Supersede, ref("z2", 1), x.sug("c", "s"))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"superseded_then_conflict": func(x *w) {
+			x.put("y", 0, m.Append, nil, x.sug("y", "u"))
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("z", 0, m.Supersede, ref("a", 1), x.sug("z", "u"))
+			x.put("b", 0, m.Conflict, ref("y", 1), x.sug("b", "s"))
+			x.forget(m.SelectSource, "s", 256)
+		},
+		"dependent_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Append, nil, lin(x.sug("b", "t"), "a", 1))
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"forget_then_sweep": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.forget(m.SelectRecord, "a", 256)
+			x.put("z", 0, m.Append, nil, x.sug("z", "t"))
+			x.sweep(256)
+		},
+		"cleanup_after_cleanup": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("a", 1, m.Append, nil, x.sug("a2", "s"))
+			x.forget(m.SelectRecord, "a", 256)
+			x.forget(m.SelectSource, "none", 1)
+		},
+		"sweep_first_expired": func(x *w) {
+			old, next := x.sug("p1", "s"), x.sug("p2", "t")
+			old.ExpiresAt = x.clock.Now().Add(time.Hour)
+			x.revise(x.remember(old), next)
+			x.clock.Advance(24 * time.Hour)
+			x.sweep(256)
+		},
+		"sweep_both_expired": func(x *w) {
+			old, next := x.sug("p1", "s"), x.sug("p2", "t")
+			old.ExpiresAt = x.clock.Now().Add(time.Hour)
+			next.ExpiresAt = x.clock.Now().Add(time.Hour)
+			x.revise(x.remember(old), next)
+			x.clock.Advance(24 * time.Hour)
+			x.sweep(256)
+		},
+		"sweep_second_expired": func(x *w) {
+			old, next := x.sug("p1", "s"), x.sug("p2", "t")
+			next.ExpiresAt = x.clock.Now().Add(time.Hour)
+			x.revise(x.remember(old), next)
+			x.clock.Advance(24 * time.Hour)
+			x.sweep(256)
+		},
+		"sweep_later_revision": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			for j := range 3 {
+				s := x.sug("q", "t")
+				if j == 2 {
+					s.ExpiresAt = x.clock.Now().Add(time.Hour)
+				}
+				var err error
+				p, err = x.e.Revise(ctx, "owner", x.scope, x.op("revise"), p.ID, p.Revision, "support", s)
+				ck(err)
+			}
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(256)
+		},
+		"append_after_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.forget(m.SelectRecord, "a", 256)
+			x.put("b", 0, m.Append, nil, x.sug("b", "t"))
+		},
+		"supersede_then_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Supersede, ref("a", 1), x.sug("b", "t"))
+			x.put("c", 0, m.Append, nil, x.sug("c", "u"))
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"related_order": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("a", 1, m.Append, nil, x.sug("a2", "s"))
+			x.put("b", 0, m.Append, ref("a", 2), x.sug("b", "t"))
+			x.put("c", 0, m.Append, ref("a", 2), x.sug("c", "u"))
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"supersede_two_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Append, nil, x.sug("b", "t"))
+			x.put("d", 0, m.Supersede, []m.RevisionRef{{RecordID: "a", Revision: 1}, {RecordID: "b", Revision: 1}}, x.sug("d", "u"))
+			x.forget(m.SelectRecord, "d", 256)
+		},
+		"forget_other_source": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "t"))
+			x.forget(m.SelectSource, "x", 256)
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"forget_one_by_one": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("b", 0, m.Append, nil, x.sug("b", "t"))
+			x.forget(m.SelectRecord, "a", 256)
+			x.forget(m.SelectRecord, "b", 256)
+		},
+		"sweep_before_record": func(x *w) {
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.sweep(256)
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+		},
+		"forget_unknown_record": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.forget(m.SelectRecord, "none", 256)
+		},
+		"extract_after_epoch": func(x *w) {
+			x.forget(m.SelectSource, "none", 256)
+			_, err := m.Extract(ctx, x.e, "owner", x.scope, m.ExtractionJob{OperationID: "x", ProviderVersion: "v", Purpose: "support"}, "in", m.JSONCodec[string]{},
+				reference.ExtractorFunc[string, string, string](func(context.Context, string) ([]S, error) { return []S{x.sug("a", "s"), x.sug("b", "t")}, nil }))
+			ck(err)
+		},
+		"one_record": func(x *w) { x.put("a", 0, m.Append, nil, x.sug("a", "s")) },
+		"sweep_five": func(x *w) {
+			for j := range 5 {
+				x.put(fmt.Sprint("r", j), 0, m.Append, nil, x.sug(fmt.Sprint(j), "s"))
+			}
+			x.sweep(256)
+		},
+		"sweep_expired_record": func(x *w) {
+			s := x.sug("p", "s")
+			s.ExpiresAt = x.clock.Now().Add(time.Hour)
+			x.put("a", 0, m.Append, nil, s)
+			x.put("b", 0, m.Append, nil, x.sug("b", "t"))
+			x.clock.Advance(2 * time.Hour)
+			x.sweep(1)
+		},
+		"forget_two_chunks": func(x *w) {
+			for j := range 1030 {
+				x.put(fmt.Sprint("r", j), 0, m.Append, nil, x.sug(fmt.Sprint(j), "s"))
+			}
+			x.forget(m.SelectSource, "s", 1024)
+		},
+		"repeated_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.reintroduce(x.forget(m.SelectSource, "s", 256))
+			x.put("b", 0, m.Append, nil, x.sug("b", "s"))
+			x.forget(m.SelectSource, "s", 256)
+			x.put("z", 0, m.Append, nil, x.sug("z", "u"))
+			x.sweep(256)
+		},
+		"released": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.reintroduce(x.forget(m.SelectSource, "s", 256))
+		},
+		"append_after_supersede": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("c", 0, m.Supersede, ref("a", 1), x.sug("c", "t"))
+			x.put("b", 0, m.Append, nil, x.sug("b", "u"))
+		},
+		"two_approvals": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			x.commit("a", p)
+			q, err := x.e.Revise(ctx, "owner", x.scope, x.op("revise"), p.ID, p.Revision, "support", x.sug("q", "t"))
+			ck(err)
+			x.commit("b", q)
+		},
+		"two_dependents": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			s := x.sug("b", "t")
+			s.Lineage = ref("a", 1)
+			x.put("b", 0, m.Append, nil, s)
+			s = x.sug("b2", "t")
+			s.Lineage = ref("a", 1)
+			x.put("b", 1, m.Append, nil, s)
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"two_sources_forget": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s", "t"))
+			x.forget(m.SelectRecord, "a", 256)
+		},
+		"lineage_second": func(x *w) {
+			x.put("a", 0, m.Append, nil, x.sug("a", "s"))
+			x.put("a", 1, m.Append, nil, x.sug("a2", "s"))
+			s := x.sug("b", "t")
+			s.Lineage = ref("a", 2)
+			x.put("b", 0, m.Append, nil, s)
+		},
+		"revise_after_epoch": func(x *w) {
+			p := x.remember(x.sug("p", "s"))
+			x.forget(m.SelectSource, "none", 256)
+			_, err := x.e.Revise(ctx, "owner", x.scope, x.op("revise"), p.ID, p.Revision, "support", x.sug("q", "t"))
+			ck(err)
+		},
+	}
+}
+
+// random applies legal and refused calls alike. Refusals must leave valid state.
+func random(seed uint64) func(*w) {
+	return func(x *w) {
+		rnd := rand.New(rand.NewPCG(seed, 6))
+		pick := func(prefix string, n int) string { return fmt.Sprint(prefix, rnd.IntN(n)) }
+		heads := map[string]m.Version{}
+		var open []P
+		commit := func(p P) {
+			a, err := x.e.Accept(ctx, "owner", x.scope, p.ID, p.Digest, p.Revision, "support")
+			if err != nil {
+				return
+			}
+			id := pick("r", 6)
+			rec := m.Reconciliation{Mode: []m.ReconcileMode{m.Append, m.Duplicate, m.Supersede, m.Conflict}[rnd.IntN(4)], PolicyVersion: "r", Basis: "b"}
+			for other, n := range heads {
+				if rnd.IntN(3) == 0 {
+					rec.Related = append(rec.Related, m.RevisionRef{RecordID: other, Revision: n})
+				}
+			}
+			r, err := x.e.Commit(ctx, "owner", x.scope, "support", m.CommitRequest{OperationID: x.op("commit"), ProposalID: p.ID, Acceptance: a, RecordID: id, Expected: heads[id], Reconcile: rec})
+			if err == nil {
+				heads[id] = r.Revision
+			}
+		}
+		for range 45 {
+			x.clock.Advance(time.Duration(rnd.IntN(3)) * time.Minute)
+			switch k := rnd.IntN(12); {
+			case k < 7:
+				payload := x.op("p")
+				if rnd.IntN(4) == 0 {
+					x.ttl.at[payload] = x.clock.Now().Add(20 * time.Minute)
+				}
+				s := x.sug(payload, pick("s", 5))
+				if rnd.IntN(3) == 0 {
+					s = x.sug(payload, "s0", "s1")
+				}
+				for id, n := range heads {
+					if rnd.IntN(6) == 0 {
+						s.Lineage = append(s.Lineage, m.RevisionRef{RecordID: id, Revision: n})
+					}
+				}
+				p, err := x.e.Remember(ctx, "owner", x.scope, x.op("remember"), "support", s)
+				if err != nil {
+					continue
+				}
+				open = append(open, p)
+				if rnd.IntN(4) > 0 {
+					commit(p)
+				}
+			case k == 7 && len(open) > 0:
+				p := open[rnd.IntN(len(open))]
+				if q, err := x.e.Revise(ctx, "owner", x.scope, x.op("revise"), p.ID, p.Revision, "support", x.sug(x.op("q"), pick("s", 5))); err == nil {
+					open = append(open, q)
+					commit(q)
+				}
+			case k == 8 && len(open) > 0:
+				p := open[rnd.IntN(len(open))]
+				_ = x.e.Reject(ctx, "owner", x.scope, p.ID, p.Digest, "support")
+			case k == 9:
+				x.forget(m.SelectRecord, pick("r", 6), 1+rnd.IntN(9))
+			case k == 10:
+				kind, id := m.SelectSource, pick("s", 5)
+				switch rnd.IntN(6) {
+				case 0:
+					kind, id = m.SelectScope, ""
+				case 1:
+					kind, id = m.SelectSubject, x.scope.Subject
+				}
+				r := x.forget(kind, id, 1+rnd.IntN(9))
+				if kind != m.SelectSource || rnd.IntN(2) == 0 {
+					_, _ = x.e.Reintroduce(ctx, "owner", x.scope, "support", m.ReintroductionRequest{OperationID: x.op("re"), Selector: r.Batch.Selector, ExpectedEpoch: r.Batch.Epoch, PolicyVersion: "v1"})
+				}
+			case k == 11:
+				x.sweep(1 + rnd.IntN(9))
+			}
+		}
+	}
+}
+
+// sinks varies the participants of random histories, including lost replies.
+func sinks(name string) []m.Sink {
+	seed, err := strconv.ParseUint(strings.TrimPrefix(name, "random_"), 10, 64)
+	if err != nil {
+		return []m.Sink{sink{name: "index"}}
+	}
+	var all []m.Sink
+	calls := 0
+	for n := range seed % 4 {
+		all = append(all, sink{name: fmt.Sprint("sink", n), fail: func() bool { calls++; return calls%3 == 1 }})
+	}
+	return all
+}
+
+func main() {
+	seeds, err := strconv.ParseUint(os.Args[2], 10, 64)
+	ck(err)
+	for seed := range seeds {
+		cases[fmt.Sprintf("random_%02d", seed)] = random(seed)
+	}
+	var names []string
+	for n := range cases {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var group sync.WaitGroup
+	slots := make(chan struct{}, 4)
+	for _, name := range names {
+		group.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Println("SEED-ERROR", name, r)
+				}
+			}()
+			path := filepath.Join(os.Args[1], name+".db")
+			db, err := sqlite.Open(ctx, path, sqlite.Options{})
+			ck(err)
+			defer db.Close()
+			scope := m.Scope{Tenant: "t", Namespace: "n", Subject: "p"}
+			pol := reference.NewPolicy(func(a string) string { return a })
+			pol.Grant("owner", scope, "v1", m.ActionRead, m.ActionPropose, m.ActionAccept, m.ActionCommit, m.ActionForget)
+			x := &w{clock: reference.NewClock(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)), reg: reference.NewRegistry[string](m.JSONCodec[string]{}), scope: scope, ttl: ttl{map[string]time.Time{}}}
+			x.e, err = m.New(m.Config[string, string, string]{Store: db, Authority: pol, Clock: x, Sources: x.reg, Retention: x.ttl, PayloadCodec: m.JSONCodec[string]{}, ReferenceCodec: m.JSONCodec[string]{}, Sinks: sinks(name),
+				Reintroduction: reference.ReintroductionFunc[string](func(context.Context, string, m.Scope, m.ReintroductionRequest) error { return nil })})
+			ck(err)
+			x.grant = func(v string) {
+				pol.Grant("owner", scope, v, m.ActionRead, m.ActionPropose, m.ActionAccept, m.ActionCommit, m.ActionForget)
+			}
+			cases[name](x)
+			raw, _ := json.Marshal([]m.Scope{scope})
+			ck(os.WriteFile(filepath.Join(os.Args[1], "scopes"), raw, 0600))
+			fmt.Println(name)
+		})
+	}
+	group.Wait()
+}
+
+func (x *w) extract(op string, ss ...S) []P {
+	out, err := m.Extract(ctx, x.e, "owner", x.scope, m.ExtractionJob{OperationID: op, ProviderVersion: "v", Purpose: "support"}, op, m.JSONCodec[string]{},
+		reference.ExtractorFunc[string, string, string](func(context.Context, string) ([]S, error) { return ss, nil }))
+	ck(err)
+	return out
+}
+
+// old stores a record that expires in an hour.
+func (x *w) old(id string) {
+	x.ttl.at["old"+id] = x.clock.Now().Add(time.Hour)
+	x.put(id, 0, m.Append, nil, x.sug("old"+id, "s"+id))
+}
+
+// step makes one Forget call without driving it to completion.
+func (x *w) step(op string, kind m.SelectorKind, id string, limit int) m.PurgeReceipt {
+	r, err := x.e.Forget(ctx, "owner", x.scope, "support", m.ForgetRequest{OperationID: op, Selector: m.Selector{Kind: kind, ID: id}, PolicyVersion: "v1", Reason: "r", Limit: limit, MaxBytes: 1 << 20})
+	ck(err)
+	return r
+}
+
+// sweepNamed forgets a record under the ID that a Sweep would give its own
+// withdrawal.
+func (x *w) sweepNamed(id, sweep string) {
+	raw, err := (m.JSONCodec[any]{}).Encode(struct {
+		Pass  string
+		Scope m.Scope
+		Ref   m.RevisionRef
+	}{sweep, x.scope, m.RevisionRef{RecordID: id, Revision: 1}})
+	ck(err)
+	x.step(fmt.Sprintf("%x", sha256.Sum256(raw)), m.SelectRecord, id, 256)
+}
+
+// lateExtract stores P and D after i@1 was replaced, because D needs j. P has a
+// second revision.
+func (x *w) lateExtract() []P {
+	x.put("i", 0, m.Append, nil, x.sug("i", "u"))
+	x.put("v", 0, m.Append, nil, x.sug("v", "u"))
+	x.put("i", 1, m.Supersede, ref("i", 1), x.sug("i2", "u"))
+	x.put("j", 0, m.Append, nil, x.sug("j", "u"))
+	ps := x.extract("ex", x.sug("P1", "u"), lin(x.sug("D", "s"), "j", 1))
+	x.revise(ps[0], x.sug("P2", "u"))
+	return ps
+}
+
+func (x *w) revise(p P, s S) P {
+	q, err := x.e.Revise(ctx, "owner", x.scope, x.op("revise"), p.ID, p.Revision, "support", s)
+	ck(err)
+	return q
+}
+func (x *w) sweepSteps(op string, limit int, gap time.Duration) {
+	for range 20000 {
+		r, err := x.e.Sweep(ctx, "owner", x.scope, "support", m.SweepRequest{OperationID: op, Limit: limit, MaxBytes: 1 << 20})
+		ck(err)
+		if r.Complete {
+			return
+		}
+		x.clock.Advance(gap)
+	}
+	panic("sweep")
+}
+
+func (x *w) try(id string, expected m.Version, mode m.ReconcileMode, related []m.RevisionRef, p P) error {
+	a, err := x.e.Accept(ctx, "owner", x.scope, p.ID, p.Digest, p.Revision, "support")
+	if err != nil {
+		return err
+	}
+	_, err = x.e.Commit(ctx, "owner", x.scope, "support", m.CommitRequest{OperationID: x.op("commit"), ProposalID: p.ID, Acceptance: a, RecordID: id, Expected: expected,
+		Reconcile: m.Reconciliation{Mode: mode, Related: related, PolicyVersion: "r", Basis: "b"}})
+	return err
+}
+func lin(s S, id string, n m.Version) S { s.Lineage = ref(id, n); return s }
+
+func (x *w) reintroduce(r m.PurgeReceipt) {
+	_, err := x.e.Reintroduce(ctx, "owner", x.scope, "support", m.ReintroductionRequest{OperationID: x.op("re"), Selector: r.Batch.Selector, ExpectedEpoch: r.Batch.Epoch, PolicyVersion: "v1"})
+	ck(err)
+}

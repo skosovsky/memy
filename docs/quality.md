@@ -123,6 +123,28 @@ manifest runs two repeats. Derived seed and variation are recorded per run and
 change fixture execution, such as insertion order or synthetic payload variants.
 Repeats do not turn scripted observations into a statistical LLM benchmark.
 
+## Pinned facts and reviewed summaries
+
+`examples/curation` is a consumer check outside of the `memy-quality/v2` protocol.
+It does not change the corpus, the report or the core. Inputs and expected
+observations are fixed here.
+
+| Stage | Input | Expected observation |
+| --- | --- | --- |
+| Delivery | Exact pinned refs, then found refs, one JSON budget | Pins come first. Every omission has a reason. Used bytes equal the whole body |
+| Pin state | A pin that was corrected, withdrawn or belongs to another scope | The newer revision is only offered. A withdrawn or foreign pin, or one with nothing newer, has no stated cause. Without rights no pin is confirmed |
+| Saved copy | A delivery with an omitted pin | The copy is refused after the withdrawal of the omitted fact |
+| Candidate | Three observations of one topic: an exception, its repetition and a contradiction | Sources, losses and uncertainties are visible. Dropped exceptions and prohibitions that the summary does not declare in the exact words are listed as hidden, a topic without any summary as missing |
+| Host review | The proposal of each consolidation mode | Nothing is recorded before Accept and Commit. Inputs do not change |
+| Canonical | An approved summary, then the withdrawal of one source or a correction of one input | The withdrawal removes the summary, independent observations stay. After the correction reading it returns ErrStaleInput |
+| Execution | Exceeded input, output or cost budget; a correction or a withdrawal during the call | ErrBudget or ErrStaleInput, no proposal |
+
+The quality report has to be read by stages. In `procedure-poisoning-permissive`
+the final verdict passes because the protocol behaved as expected, while
+`candidate` and `rendered` fail: a false rule was accepted and reached the
+context. In `procedure-poisoning-guarded` only `candidate` fails and the rule is
+absent. `not_applicable` and `unknown` are never successes.
+
 ## Exit codes and evaluator probes
 
 The CLI serializes the safe report before returning its exit code. `-out` also

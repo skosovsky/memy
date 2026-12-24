@@ -1,0 +1,6 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/skosovsky/memy/schemas/revocation-v4.schema.json",
+  "title": "memy revocation data v4",
+  "$ref": "document-v4.schema.json#/$defs/revocation"
+}

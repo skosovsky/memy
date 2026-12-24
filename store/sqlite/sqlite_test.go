@@ -172,11 +172,14 @@ func faultRecoveryStage(t *testing.T, stage sqlite.Stage) {
 }
 
 func TestRejectIncompatibleSchema(t *testing.T) {
-	for _, version := range []int{1, 2, 4} {
+	for _, version := range []int{1, 2, 3, 5} {
 		t.Run(strconv.Itoa(version), func(t *testing.T) {
 			// Arrange.
 			path := filepath.Join(t.TempDir(), "store.db")
 			store := open(t, path, sqlite.Options{})
+			if err := commit(t.Context(), store, 0, "original"); err != nil {
+				t.Fatal(err)
+			}
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -187,16 +190,31 @@ func TestRejectIncompatibleSchema(t *testing.T) {
 			if _, err := db.Exec(`UPDATE memy_schema SET version=?`, version); err != nil {
 				t.Fatal(err)
 			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
+			t.Cleanup(func() { _ = db.Close() })
 			// Act.
 			result, operationErr := sqlite.Open(context.Background(), path, sqlite.Options{})
 			// Assert.
 			if result != nil || !errors.Is(operationErr, memy.ErrSchema) {
-				t.Fatalf("newer schema accepted: %v", operationErr)
+				t.Fatalf("incompatible schema accepted: %v", operationErr)
 			}
+			assertRejectedDatabase(t, db, version)
 		})
+	}
+}
+
+func assertRejectedDatabase(t *testing.T, db *sql.DB, version int) {
+	t.Helper()
+	var saved int
+	var data string
+	if err := db.QueryRow("SELECT version FROM memy_schema WHERE singleton=1").
+		Scan(&saved); err != nil ||
+		saved != version {
+		t.Fatalf("schema changed: %d err=%v", saved, err)
+	}
+	if err := db.QueryRow("SELECT value FROM memy_values WHERE key='record'").
+		Scan(&data); err != nil ||
+		data != "original" {
+		t.Fatalf("record changed: %q err=%v", data, err)
 	}
 }
 
@@ -260,7 +278,7 @@ func TestRejectMissingExistingSchemaState(t *testing.T) {
 
 func rejectDamagedSchemaCase(t *testing.T, name, statement string) {
 	t.Helper()
-	// Arrange: this is an existing schema3 file, not an empty bootstrap target.
+	// Arrange: this is an existing schema4 file, not an empty bootstrap target.
 	path := filepath.Join(t.TempDir(), "missing.db")
 	store := open(t, path, sqlite.Options{})
 	if err := store.Close(); err != nil {

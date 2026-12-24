@@ -44,6 +44,8 @@ const (
 )
 
 // PurgeBatch is a content-free durable deletion handle shared with managed sinks.
+// A receiver applies every chunk to matching artifacts with write epochs below
+// Epoch, even when the scope has already seen this epoch or a later one.
 type PurgeBatch struct {
 	OperationID string   `json:"operation_id"`
 	Scope       Scope    `json:"scope"`
@@ -54,6 +56,7 @@ type PurgeBatch struct {
 }
 
 // PurgeAck proves the sink applied this exact batch under its deletion contract.
+// A durable receiver returns it after the epoch barrier and deletion commit.
 type PurgeAck struct {
 	Sink        string  `json:"sink"`
 	OperationID string  `json:"operation_id"`
@@ -62,7 +65,7 @@ type PurgeAck struct {
 }
 
 // Sink is an explicitly managed derived-data deletion participant. Its Purge
-// must be idempotent and remove all artifacts dependent on the given records.
+// must idempotently remove matching artifacts written before the batch epoch.
 type Sink interface {
 	Name() string
 	Purge(context.Context, PurgeBatch) (PurgeAck, error)
@@ -194,23 +197,24 @@ func (e *Engine[P, R, A]) Forget(
 	if operationErr != nil {
 		return PurgeReceipt{}, operationErr
 	}
+	var initial PurgeReceipt
 	operationErr = e.raw.Update(ctx, scope, func(b Bucket) error {
 		if err := activeSweepGate(b, scope); err != nil {
 			return err
 		}
-		return e.beginPurge(ctx, b, authority, scope, purpose, decision, request, requestDigest)
+		return e.beginPurge(ctx, b, authority, scope, purpose, decision, request, requestDigest, &initial)
 	})
 	if operationErr != nil {
 		return PurgeReceipt{}, operationErr
 	}
 	receipt, used, operationErr := e.advancePurge(ctx, authority, scope, purpose, request)
 	if operationErr != nil {
-		return PurgeReceipt{}, operationErr
+		return initial, operationErr
 	}
 	if receipt.State == RevocationCommitted {
 		return receipt, nil
 	}
-	finished, _, finishErr := e.finishPurge(ctx, authority, scope, purpose, request.OperationID, request.Limit-used)
+	finished, _, finishErr := e.finishPurge(ctx, authority, scope, purpose, receipt, request.Limit-used)
 	return finished, finishErr
 }
 
@@ -274,70 +278,94 @@ func selectedProposal(p proposalDisk, selector Selector, records map[string]bool
 }
 
 func (e *Engine[P, R, A]) finishPurge(
-	ctx context.Context, authority A, scope Scope, purpose, operationID string, limit int,
+	ctx context.Context, authority A, scope Scope, purpose string, receipt PurgeReceipt, limit int,
 ) (PurgeReceipt, int, error) {
-	original, authErr := e.authorize(ctx, authority, scope, ActionForget, purpose)
-	if authErr != nil {
-		return PurgeReceipt{}, 0, authErr
+	original, err := e.authorize(ctx, authority, scope, ActionForget, purpose)
+	if err != nil {
+		return receipt, 0, err
 	}
-	receipt, readErr := e.readPurge(ctx, scope, operationID)
-	if readErr != nil {
-		return PurgeReceipt{}, 0, readErr
-	}
-	if receipt.State == PurgeComplete || receipt.State == RevocationCommitted {
-		if finalAuthErr := e.reauthorize(ctx, authority, scope, ActionForget, purpose, original); finalAuthErr != nil {
-			return receipt, 0, finalAuthErr
+	var confirmed int
+	if len(receipt.Sinks) == 0 && receipt.awaitingChunk(receipt.Batch.Chunk) {
+		var empty SinkResult
+		updated, _, updateErr := e.persistSinkResult(
+			ctx,
+			authority,
+			scope,
+			purpose,
+			receipt.Batch.OperationID,
+			receipt.Batch.Chunk,
+			empty,
+		)
+		if updateErr != nil {
+			return receipt, 0, updateErr
 		}
-		return receipt, 0, nil
+		receipt = updated
+	} else {
+		receipt, confirmed, err = e.dispatchPurge(ctx, authority, scope, purpose, receipt, limit)
+		if err != nil {
+			return receipt, confirmed, err
+		}
 	}
-	attempts := 0
+	return receipt, confirmed, e.reauthorize(ctx, authority, scope, ActionForget, purpose, original)
+}
+
+func (r PurgeReceipt) pendingNames() []string {
+	names := make([]string, 0, len(r.Sinks))
+	for _, sink := range r.Sinks {
+		if !sink.Acknowledged {
+			names = append(names, sink.Name)
+		}
+	}
+	return names
+}
+
+func (e *Engine[P, R, A]) dispatchPurge(
+	ctx context.Context, authority A, scope Scope, purpose string, receipt PurgeReceipt, limit int,
+) (PurgeReceipt, int, error) {
+	chunk := receipt.Batch.Chunk
+	operationID := receipt.Batch.OperationID
 	confirmed := 0
-	for _, result := range receipt.Sinks {
-		if result.Acknowledged {
-			continue
-		}
-		if attempts >= limit {
+	attempts := 0
+	// Another caller can advance between commit and the return of Update.
+	// Refresh before dispatch, keeping only the original pending names.
+	for _, name := range receipt.pendingNames() {
+		if attempts >= limit || !receipt.awaitingChunk(chunk) {
 			break
 		}
+		current, readErr := e.readPurge(ctx, scope, operationID)
+		if readErr != nil {
+			return receipt, confirmed, readErr
+		}
+		receipt = current
+		if !receipt.awaitingChunk(chunk) {
+			break
+		}
+		i := sinkIndex(receipt.Sinks, name)
+		if i < 0 {
+			return receipt, confirmed, ErrSchema
+		}
+		if receipt.Sinks[i].Acknowledged {
+			continue
+		}
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return receipt, confirmed, cancelErr
+		}
 		attempts++
-		if cancellationErr := ctx.Err(); cancellationErr != nil {
-			return receipt, confirmed, cancellationErr
-		}
-		status := e.purgeSink(ctx, receipt.Batch, result.Name)
-		updated, updateErr := e.persistSinkResult(
-			ctx,
-			authority,
-			scope,
-			purpose,
-			operationID,
-			receipt.Batch.Chunk,
-			status,
-		)
+		status := e.purgeSink(ctx, receipt.Batch, name)
+		updated, saved, updateErr := e.persistSinkResult(ctx, authority, scope, purpose, operationID, chunk, status)
 		if updateErr != nil {
 			return receipt, confirmed, updateErr
 		}
 		receipt = updated
-		confirmed++
-	}
-	if len(receipt.Sinks) == 0 {
-		updated, updateErr := e.persistSinkResult(
-			ctx,
-			authority,
-			scope,
-			purpose,
-			operationID,
-			receipt.Batch.Chunk,
-			SinkResult{Name: "", Acknowledged: false, ErrorCode: ""},
-		)
-		if updateErr != nil {
-			return receipt, confirmed, updateErr
+		if saved {
+			confirmed++
 		}
-		receipt = updated
-	}
-	if finalAuthErr := e.reauthorize(ctx, authority, scope, ActionForget, purpose, original); finalAuthErr != nil {
-		return receipt, confirmed, finalAuthErr
 	}
 	return receipt, confirmed, nil
+}
+
+func (r PurgeReceipt) awaitingChunk(chunk uint64) bool {
+	return r.Batch.Chunk == chunk && (r.State == PurgePending || r.State == PurgeFailed)
 }
 
 func expectedForgetRevisions(b Bucket, scope Scope, expectedRefs []RevisionRef) error {

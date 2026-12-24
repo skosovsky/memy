@@ -1,0 +1,122 @@
+// Built in a temporary module pinned to the published v0.4.2 archive.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	m "github.com/skosovsky/memy"
+	"github.com/skosovsky/memy/reference"
+	"github.com/skosovsky/memy/store/sqlite"
+)
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func main() {
+	ctx := context.Background()
+	mode, path := os.Args[1], os.Args[2]
+	db, err := sqlite.Open(ctx, path, sqlite.Options{})
+	if mode == "reject" {
+		if !errors.Is(err, m.ErrSchema) || db != nil {
+			panic("v3 accepted v4")
+		}
+		return
+	}
+	check(err)
+	defer db.Close()
+	for _, tenant := range []string{"north", "south"} {
+		scope := m.Scope{Tenant: tenant, Namespace: "notes", Subject: "person"}
+		policy := reference.NewPolicy(func(a string) string { return a })
+		policy.Grant("owner", scope, "v1", m.ActionRead, m.ActionPropose, m.ActionAccept, m.ActionCommit, m.ActionForget)
+		clock := reference.NewClock(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
+		reg := reference.NewRegistry[string](m.JSONCodec[string]{})
+		source := func(id string) m.Source[string] {
+			s := m.Source[string]{ID: id, Revision: "1", Reference: id}
+			check(reg.Put(scope, s))
+			return s
+		}
+		e, err := m.New(m.Config[string, string, string]{Store: db, Authority: policy, Clock: clock, Sources: reg, Retention: reference.Retain[string]{Version: "ttl"}, PayloadCodec: m.JSONCodec[string]{}, ReferenceCodec: m.JSONCodec[string]{}})
+		check(err)
+		forget := func(id string) {
+			req := m.ForgetRequest{OperationID: "forget-" + id, Selector: m.Selector{Kind: m.SelectSource, ID: id}, PolicyVersion: "v1", Reason: "withdrawn", Limit: 256, MaxBytes: 1 << 20}
+			for n := 0; n < 100; n++ {
+				r, err := e.Forget(ctx, "owner", scope, "support", req)
+				check(err)
+				if r.State == m.PurgeComplete {
+					return
+				}
+			}
+			panic("incomplete")
+		}
+		if mode == "rollback" {
+			source("keep")
+			forget("keep")
+			if _, err = e.Get(ctx, "owner", scope, "other", m.ReadOptions{}); !errors.Is(err, m.ErrRevoked) && !errors.Is(err, m.ErrNotFound) {
+				panic(fmt.Sprint(err))
+			}
+			continue
+		}
+		propose := func(id, src string, expires time.Time) m.Proposal[string, string] {
+			clock.Advance(time.Second)
+			p, err := e.Remember(ctx, "owner", scope, "remember-"+id, "support", m.Suggestion[string, string]{Payload: id, Sources: []m.Source[string]{source(src)}, Evidence: "fixture", Extractor: "manual", ExpiresAt: expires})
+			check(err)
+			return p
+		}
+		accept := func(p m.Proposal[string, string]) m.Acceptance {
+			a, err := e.Accept(ctx, "owner", scope, p.ID, p.Digest, p.Revision, "support")
+			check(err)
+			return a
+		}
+		commit := func(id, op, src string, expected m.Version) {
+			p := propose(op, src, time.Time{})
+			a := accept(p)
+			req := m.CommitRequest{OperationID: op, ProposalID: p.ID, Acceptance: a, RecordID: id, Expected: expected, Reconcile: m.Reconciliation{Mode: m.Append, PolicyVersion: "resolver", Basis: "review"}}
+			if expected != 0 {
+				req.Reconcile.Mode = m.Supersede
+				req.Reconcile.Related = []m.RevisionRef{{RecordID: id, Revision: expected}}
+			}
+			receipt, err := e.Commit(ctx, "owner", scope, "support", req)
+			check(err)
+			if op == "first" {
+				check(json.NewEncoder(os.Stdout).Encode(req))
+				check(json.NewEncoder(os.Stdout).Encode(receipt))
+			}
+		}
+		commit("fact", "first", "source", 0)
+		commit("fact", "second", "source", 1)
+		commit("other", "independent", "keep", 0)
+		commit("gone", "revoked", "remove", 0)
+		forget("remove")
+		for n := 0; n < 100; n++ {
+			result, sweepErr := e.Sweep(ctx, "owner", scope, "support", m.SweepRequest{OperationID: "done-sweep", Limit: 256, MaxBytes: 1 << 20})
+			check(sweepErr)
+			if result.Complete {
+				break
+			}
+			if n == 99 {
+				panic("sweep")
+			}
+		}
+		accept(propose("expired", "keep", clock.Now().Add(time.Minute)))
+		clock.Advance(time.Hour)
+		rejected := propose("declined", "keep", time.Time{})
+		check(e.Reject(ctx, "owner", scope, rejected.ID, rejected.Digest, "support"))
+		pending := propose("pending", "keep", time.Time{})
+		check(json.NewEncoder(os.Stdout).Encode(accept(pending)))
+		check(db.View(ctx, scope, func(b m.Bucket) error {
+			page, err := b.Scan(m.ScanOptions{Limit: 1, MaxBytes: 1 << 20, Plan: "migration"})
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(page.Cursor)
+		}))
+	}
+}

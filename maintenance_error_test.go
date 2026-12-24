@@ -19,6 +19,9 @@ func maintenanceErrorCase(t *testing.T, backend, operation string) {
 	t.Helper()
 	// Arrange: one canonical record and a deliberately interrupted durable pass.
 	f := newFixture(t, raceStore(t, backend))
+	neighbor := f.scope
+	neighbor.Subject = "neighbor"
+	f.policy.Grant(f.actor.actor, neighbor, "authority/v1", memy.ActionRead)
 	proposal := f.propose(t, "remember", "private", memy.Interval{})
 	f.commit(t, f.acceptedRequest(t, "commit", "timezone", 0, proposal, memy.Append))
 	request := memy.ForgetRequest{
@@ -50,6 +53,9 @@ func maintenanceErrorCase(t *testing.T, backend, operation string) {
 	// Assert: existing revoke inspection survives with an explicit transient discriminator.
 	if !errors.Is(readErr, memy.ErrRevoked) || !errors.Is(readErr, memy.ErrMaintenance) {
 		t.Fatalf("maintenance=%v", readErr)
+	}
+	if _, err := f.engine.Fence(t.Context(), f.actor, neighbor, "assist"); err != nil {
+		t.Fatalf("neighbor fenced by maintenance: %v", err)
 	}
 	if operation == "sweep" {
 		if _, err := fullSweep(t.Context(), f.engine, f.actor, f.scope, "assist", "pass"); err != nil {

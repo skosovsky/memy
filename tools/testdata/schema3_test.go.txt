@@ -1,0 +1,64 @@
+package sqlite
+
+import (
+	"database/sql"
+	"os"
+	"strconv"
+	"testing"
+
+	"github.com/skosovsky/memy"
+)
+
+func TestUpstreamDriver(t *testing.T) {
+	// Arrange.
+	path := os.Getenv("MEMY_AUDIT_TEMP_DB")
+	if path == "" {
+		t.Fatal("requires isolated audit db")
+	}
+	step, err := strconv.Atoi(os.Getenv("MEMY_AUDIT_STEP"))
+	if err != nil || step < 1 || step > 3 {
+		t.Fatal("invalid test step")
+	}
+	ctx := t.Context()
+	s, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	scope := memy.Scope{Tenant: "audit", Namespace: "test", Subject: "fixture"}
+	// Act.
+	err = s.Update(ctx, scope, func(b memy.Bucket) error {
+		v, e := b.Get("fixture")
+		if e != nil {
+			return e
+		}
+		if int(v.Version) != step-1 || (step > 1 && string(v.Data) != strconv.Itoa(step-1)) {
+			t.Errorf("prior=%+v", v)
+			return memy.ErrSchema
+		}
+		next, e := b.Put("fixture", v.Version, []byte(strconv.Itoa(step)))
+		if e == nil && int(next) != step {
+			return memy.ErrSchema
+		}
+		return e
+	})
+	// Assert.
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, db := range []*sql.DB{s.db, s.reads} {
+		var version, mode, integrity string
+		var durable, secure, schema int
+		e := db.QueryRowContext(ctx, "SELECT sqlite_version(),journal_mode,synchronous,secure_delete,version FROM pragma_journal_mode, pragma_synchronous, pragma_secure_delete, memy_schema").Scan(&version, &mode, &durable, &secure, &schema)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); e != nil {
+			t.Fatal(e)
+		}
+		t.Logf("step=%d sqlite=%s journal=%s synchronous=%d secure_delete=%d schema=%d integrity=%s", step, version, mode, durable, secure, schema, integrity)
+		if version != os.Getenv("MEMY_ENGINE") || mode != "wal" || durable != 2 || secure != 1 || schema != 3 || integrity != "ok" {
+			t.Fail()
+		}
+	}
+}

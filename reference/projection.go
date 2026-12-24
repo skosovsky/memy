@@ -6,10 +6,11 @@ import (
 	"sync"
 
 	"github.com/skosovsky/memy"
+	"github.com/skosovsky/memy/internal/purgebatch"
 )
 
 type artifact struct {
-	scope   memy.Scope
+	epoch   memy.Version
 	lineage []memy.RevisionRef
 	data    []byte
 }
@@ -19,13 +20,17 @@ type artifact struct {
 type ProjectionSink struct {
 	mu        sync.Mutex
 	name      string
-	artifacts map[string]artifact
+	artifacts map[memy.Scope]map[string]artifact
+	epochs    map[memy.Scope]memy.Version
 	failure   error
 }
 
 // NewProjectionSink creates an empty managed projection participant.
 func NewProjectionSink(name string) *ProjectionSink {
-	return &ProjectionSink{name: name, artifacts: make(map[string]artifact), mu: sync.Mutex{}, failure: nil}
+	return &ProjectionSink{
+		name: name, artifacts: make(map[memy.Scope]map[string]artifact),
+		epochs: make(map[memy.Scope]memy.Version), mu: sync.Mutex{}, failure: nil,
+	}
 }
 
 // Name identifies the sink in durable purge receipts.
@@ -35,7 +40,7 @@ func (s *ProjectionSink) Name() string { return s.name }
 func (s *ProjectionSink) Put(
 	ctx context.Context,
 	handle string,
-	scope memy.Scope,
+	fence memy.EpochFence,
 	lineage []memy.RevisionRef,
 	data []byte,
 ) error {
@@ -45,13 +50,29 @@ func (s *ProjectionSink) Put(
 	if handle == "" || len(lineage) == 0 || len(data) == 0 {
 		return memy.ErrInvalid
 	}
-	if err := scope.Validate(); err != nil {
+	if err := validateWriteFence(fence); err != nil {
 		return err
+	}
+	for _, ref := range lineage {
+		if err := ref.Validate(); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.artifacts[handle] = artifact{
-		scope:   scope,
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	scope := fence.Scope
+	if fence.Epoch < s.epochs[scope] {
+		return memy.ErrStaleInput
+	}
+	s.epochs[scope] = fence.Epoch
+	if s.artifacts[scope] == nil {
+		s.artifacts[scope] = make(map[string]artifact)
+	}
+	s.artifacts[scope][handle] = artifact{
+		epoch:   fence.Epoch,
 		lineage: append([]memy.RevisionRef(nil), lineage...),
 		data:    bytes.Clone(data),
 	}
@@ -60,43 +81,50 @@ func (s *ProjectionSink) Put(
 
 // Contains inspects metadata only; cached payload must be revalidated by core
 // before serving. This adapter never exposes a raw payload read API.
-func (s *ProjectionSink) Contains(handle string) bool {
+func (s *ProjectionSink) Contains(scope memy.Scope, handle string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, ok := s.artifacts[handle]
+	_, ok := s.artifacts[scope][handle]
 	return ok
 }
 
 // FailPurge injects a deletion failure independently from canonical revoke.
 func (s *ProjectionSink) FailPurge(err error) { s.mu.Lock(); defer s.mu.Unlock(); s.failure = err }
 
-// Purge acknowledges only after all selected/dependent artifacts are removed.
+// Purge acknowledges after removing selected or dependent copies written
+// before the batch epoch.
 func (s *ProjectionSink) Purge(ctx context.Context, batch memy.PurgeBatch) (memy.PurgeAck, error) {
-	if err := ctx.Err(); err != nil {
+	if err := purgebatch.Validate(batch); err != nil {
 		return memy.PurgeAck{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return memy.PurgeAck{}, err
+	}
 	if s.failure != nil {
 		return memy.PurgeAck{}, s.failure
 	}
-	selected := make(map[string]bool, len(batch.Records))
-	for _, id := range batch.Records {
-		selected[id] = true
-	}
-	for handle, value := range s.artifacts {
-		if value.scope != batch.Scope {
+	s.epochs[batch.Scope] = max(s.epochs[batch.Scope], batch.Epoch)
+	selected := purgeSelection(batch)
+	values := s.artifacts[batch.Scope]
+	for handle, value := range values {
+		if value.epoch >= batch.Epoch {
 			continue
 		}
-		remove := batch.Selector.Kind == memy.SelectScope || batch.Selector.Kind == memy.SelectSubject
+		if selected == nil {
+			delete(values, handle)
+			continue
+		}
 		for _, ref := range value.lineage {
 			if selected[ref.RecordID] {
-				remove = true
+				delete(values, handle)
+				break
 			}
 		}
-		if remove {
-			delete(s.artifacts, handle)
-		}
+	}
+	if len(values) == 0 {
+		delete(s.artifacts, batch.Scope)
 	}
 	return memy.PurgeAck{Sink: s.name, OperationID: batch.OperationID, Epoch: batch.Epoch, Chunk: batch.Chunk}, nil
 }

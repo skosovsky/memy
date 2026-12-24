@@ -2,13 +2,13 @@ package host_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 
 	"github.com/skosovsky/memy"
+	"github.com/skosovsky/memy/envelope"
 	"github.com/skosovsky/memy/examples/managed-projections/checkpoint"
 	"github.com/skosovsky/memy/examples/managed-projections/host"
 	"github.com/skosovsky/memy/reference"
@@ -46,9 +46,9 @@ func persist(
 	sc memy.Scope,
 	handle string,
 	refs ...memy.RevisionRef,
-) (string, memy.EpochFence, memy.ProjectedRecallResult[string, string]) {
+) (string, memy.EpochFence, host.Result) {
 	t.Helper()
-	fence, result, err := s.Prepare(t.Context(), sc, refs)
+	fence, result, err := s.Prepare(t.Context(), sc, refs, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestDurableMultiLineagePendingRetryRestore(t *testing.T) {
 	b := seed(t, s, sc, "b")
 	first, fence, result := persist(t, s, sc, "first", a, b)
 	second, _, _ := persist(t, s, sc, "second", a, b)
-	raw, err := json.Marshal(result)
+	body, err := envelope.PrepareJSON(sc, result, host.MaxBodyBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,17 +88,9 @@ func TestDurableMultiLineagePendingRetryRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, key := range []string{first, second} {
-		data, readErr := checkpoint.ReadValidated(
-			t.Context(),
-			reopened.Checkpoints,
-			reopened.Engine,
-			"reader",
-			sc,
-			host.Purpose,
-			key,
-		)
-		if readErr == nil || len(data) != 0 {
-			t.Fatalf("revoked checkpoint returned %q err=%v", data, readErr)
+		data, readErr := reopened.Read(t.Context(), sc, key)
+		if readErr == nil || len(data.Data) != 0 {
+			t.Fatalf("revoked checkpoint returned %q err=%v", data.Data, readErr)
 		}
 	}
 	complete, err := reopened.Forget(t.Context(), sc, a)
@@ -109,7 +101,7 @@ func TestDurableMultiLineagePendingRetryRestore(t *testing.T) {
 	_, err = reopened.Checkpoints.Put(
 		t.Context(),
 		fence,
-		checkpoint.Artifact{Scope: sc, Handle: "late", Lineage: []memy.RevisionRef{a, b}, Data: raw},
+		checkpoint.Artifact{Scope: sc, Handle: "late", Lineage: body.Lineage, Data: body.Data},
 	)
 	if !errors.Is(err, memy.ErrStaleInput) {
 		t.Fatalf("late retry err=%v", err)
@@ -135,16 +127,18 @@ func TestDurableMultiLineagePendingRetryRestore(t *testing.T) {
 	oldKey, err := restored.Put(
 		t.Context(),
 		fence,
-		checkpoint.Artifact{Scope: sc, Handle: "old-backup", Lineage: []memy.RevisionRef{a, b}, Data: raw},
+		checkpoint.Artifact{Scope: sc, Handle: "old-backup", Lineage: body.Lineage, Data: body.Data},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := checkpoint.ReadValidated(t.Context(), restored, final.Engine, "reader", sc, host.Purpose, oldKey)
-	if err == nil || len(data) != 0 {
-		t.Fatalf("restored revoked data=%q err=%v", data, err)
+	data, err := checkpoint.ReadValidated(
+		t.Context(), restored, final.Engine, "reader", sc, host.Purpose, oldKey, host.Decode,
+	)
+	if err == nil || len(data.Data) != 0 {
+		t.Fatalf("restored revoked data=%q err=%v", data.Data, err)
 	}
-	_, got, err := final.Prepare(t.Context(), sc, []memy.RevisionRef{a, b})
+	_, got, err := final.Prepare(t.Context(), sc, []memy.RevisionRef{a, b}, 0)
 	if err != nil || len(got.Projections) != 1 || got.Projections[0].RecordID != "b" {
 		t.Fatalf("late index body=%+v err=%v", got, err)
 	}
@@ -179,15 +173,7 @@ func TestCheckpointScopeIsolationAndStructuralKeys(t *testing.T) {
 		t.Fatalf("receipt=%+v err=%v", receipt, err)
 	}
 	for i := 1; i < len(scopes); i++ {
-		if _, err = checkpoint.ReadValidated(
-			t.Context(),
-			s.Checkpoints,
-			s.Engine,
-			"reader",
-			scopes[i],
-			host.Purpose,
-			keys[i],
-		); err != nil {
+		if _, err = s.Read(t.Context(), scopes[i], keys[i]); err != nil {
 			t.Fatal(err)
 		}
 		if _, err = s.Checkpoints.Load(t.Context(), scopes[0], keys[i]); !errors.Is(err, memy.ErrNotFound) {
@@ -201,7 +187,7 @@ func TestForgetBetweenProjectionAndPersistence(t *testing.T) {
 	s := openSession(t, t.TempDir())
 	sc := scope()
 	ref := seed(t, s, sc, "fact")
-	fence, result, err := s.Prepare(t.Context(), sc, []memy.RevisionRef{ref})
+	fence, result, err := s.Prepare(t.Context(), sc, []memy.RevisionRef{ref}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,11 +216,11 @@ func TestWriteBeforeForgetAndUnknownCallbackOutcome(t *testing.T) {
 	s := openSession(t, t.TempDir())
 	sc := scope()
 	ref := seed(t, s, sc, "fact")
-	fence, result, err := s.Prepare(t.Context(), sc, []memy.RevisionRef{ref})
+	fence, result, err := s.Prepare(t.Context(), sc, []memy.RevisionRef{ref}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := json.Marshal(result)
+	body, err := envelope.PrepareJSON(sc, result, host.MaxBodyBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +234,7 @@ func TestWriteBeforeForgetAndUnknownCallbackOutcome(t *testing.T) {
 		writeDone <- s.Engine.WithDerivedWrite(context.Background(), "reader", fence, host.Purpose, []memy.RevisionRef{ref}, func(ctx context.Context) error {
 			callbacks.Add(1)
 			var putErr error
-			key, putErr = s.Checkpoints.Put(ctx, fence, checkpoint.Artifact{Scope: sc, Handle: "ambiguous", Lineage: []memy.RevisionRef{ref}, Data: raw})
+			key, putErr = s.Checkpoints.Put(ctx, fence, checkpoint.Artifact{Scope: sc, Handle: "ambiguous", Lineage: body.Lineage, Data: body.Data})
 			close(entered)
 			<-release
 			if putErr != nil {
@@ -281,9 +267,9 @@ func TestCheckpointSourceChangeAndCancellationFailClosed(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	// Act and Assert: cancellation is preserved without delivering bytes.
-	data, err := checkpoint.ReadValidated(ctx, s.Checkpoints, s.Engine, "reader", sc, host.Purpose, key)
-	if !errors.Is(err, context.Canceled) || len(data) != 0 {
-		t.Fatalf("cancel data=%q err=%v", data, err)
+	data, err := s.Read(ctx, sc, key)
+	if !errors.Is(err, context.Canceled) || len(data.Data) != 0 {
+		t.Fatalf("cancel data=%q err=%v", data.Data, err)
 	}
 	if err = s.Sources.Put(
 		sc,
@@ -291,38 +277,34 @@ func TestCheckpointSourceChangeAndCancellationFailClosed(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	data, err = checkpoint.ReadValidated(t.Context(), s.Checkpoints, s.Engine, "reader", sc, host.Purpose, key)
-	if err == nil || len(data) != 0 {
-		t.Fatalf("stale source data=%q err=%v", data, err)
+	data, err = s.Read(t.Context(), sc, key)
+	if err == nil || len(data.Data) != 0 {
+		t.Fatalf("stale source data=%q err=%v", data.Data, err)
 	}
 }
 
 func TestCheckpointMissingAndUnavailableCanonicalLineage(t *testing.T) {
 	t.Run("missing exact revision", func(t *testing.T) {
-		// Arrange: a restored checkpoint references canonical data that is missing.
-		s := openSession(t, t.TempDir())
+		// Arrange: a well-formed copy arrives without its canonical database.
+		origin, s := openSession(t, t.TempDir()), openSession(t, t.TempDir())
 		sc := scope()
 		if err := s.Provision(sc); err != nil {
 			t.Fatal(err)
 		}
-		key, err := s.Checkpoints.Put(
-			t.Context(),
-			memy.EpochFence{Scope: sc},
-			checkpoint.Artifact{
-				Scope:   sc,
-				Handle:  "orphan",
-				Lineage: []memy.RevisionRef{{RecordID: "missing", Revision: 7}},
-				Data:    []byte("old checkpoint"),
-			},
-		)
+		source, _, _ := persist(t, origin, sc, "orphan", seed(t, origin, sc, "missing"))
+		artifact, err := origin.Checkpoints.Load(t.Context(), sc, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := s.Checkpoints.Put(t.Context(), memy.EpochFence{Scope: sc}, artifact)
 		if err != nil {
 			t.Fatal(err)
 		}
 		// Act.
-		data, err := checkpoint.ReadValidated(t.Context(), s.Checkpoints, s.Engine, "reader", sc, host.Purpose, key)
+		data, err := s.Read(t.Context(), sc, key)
 		// Assert.
-		if err == nil || len(data) != 0 {
-			t.Fatalf("orphan data=%q err=%v", data, err)
+		if !errors.Is(err, memy.ErrNotFound) || len(data.Data) != 0 {
+			t.Fatalf("orphan data=%q err=%v", data.Data, err)
 		}
 		if _, err = s.Checkpoints.Load(t.Context(), sc, key); !errors.Is(err, memy.ErrNotFound) {
 			t.Fatalf("orphan not invalidated: %v", err)
@@ -338,10 +320,10 @@ func TestCheckpointMissingAndUnavailableCanonicalLineage(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Act.
-		data, err := checkpoint.ReadValidated(t.Context(), s.Checkpoints, s.Engine, "reader", sc, host.Purpose, key)
+		data, err := s.Read(t.Context(), sc, key)
 		// Assert: there is no cache fallback when eligibility cannot be proven.
-		if err == nil || len(data) != 0 {
-			t.Fatalf("unverified data=%q err=%v", data, err)
+		if err == nil || len(data.Data) != 0 {
+			t.Fatalf("unverified data=%q err=%v", data.Data, err)
 		}
 	})
 }
@@ -408,13 +390,15 @@ func TestCheckpointDeliveryRevalidatesAfterAllStorageIO(t *testing.T) {
 				}
 			}}
 			// Act.
-			data, err := checkpoint.ReadValidated(t.Context(), reader, engine, "reader", sc, host.Purpose, key)
+			data, err := checkpoint.ReadValidated(
+				t.Context(), reader, engine, "reader", sc, host.Purpose, key, host.Decode,
+			)
 			// Assert: either I/O precedes the final gate or changed authority/source blocks delivery.
-			if reader.changed && (err == nil || len(data) != 0) {
-				t.Fatalf("host changed during I/O but data=%q err=%v", data, err)
+			if reader.changed && (err == nil || len(data.Data) != 0) {
+				t.Fatalf("host changed during I/O but data=%q err=%v", data.Data, err)
 			}
-			if !reader.changed && (err != nil || len(data) == 0) {
-				t.Fatalf("valid delivery data=%q err=%v", data, err)
+			if !reader.changed && (err != nil || len(data.Data) == 0) {
+				t.Fatalf("valid delivery data=%q err=%v", data.Data, err)
 			}
 		})
 	}

@@ -11,23 +11,11 @@ const purgeUnsupported = "unsupported"
 func (e *Engine[P, R, A]) readPurge(ctx context.Context, scope Scope, operationID string) (PurgeReceipt, error) {
 	var receipt PurgeReceipt
 	readErr := e.raw.FencedView(ctx, scope, func(b Bucket) error {
-		_, documentErr := readDocument(b, objectKey("purge", operationID), "purge", &receipt)
-		if documentErr != nil {
-			return documentErr
-		}
-		if err := validatePurgeBinding(receipt, scope, operationID); err != nil {
-			return err
-		}
-		var job purgeJobDisk
-		if _, err := readDocument(b, objectKey("purge_job", operationID), "purge-job", &job); err != nil {
-			return err
-		}
-		return validateStoredPurge(b, job, receipt)
+		state, _, err := loadPurgeAdvance(b, scope, operationID)
+		receipt = state.receipt
+		return err
 	})
-	if readErr != nil {
-		return PurgeReceipt{}, readErr
-	}
-	return receipt, nil
+	return receipt, readErr
 }
 
 func validatePurgeBinding(receipt PurgeReceipt, scope Scope, operationID string) error {
@@ -65,32 +53,32 @@ func (e *Engine[P, R, A]) purgeSink(ctx context.Context, batch PurgeBatch, name 
 // Reloading and merging acknowledgements preserves concurrent retries. External
 // error strings are deliberately excluded from the durable content-free receipt.
 func (e *Engine[P, R, A]) persistSinkResult(
-	ctx context.Context, authority A, scope Scope, purpose, operationID string, chunk uint64, status SinkResult,
-) (PurgeReceipt, error) {
+	ctx context.Context,
+	authority A,
+	scope Scope,
+	purpose, operationID string,
+	chunk uint64,
+	status SinkResult,
+) (PurgeReceipt, bool, error) {
 	decision, authErr := e.authorize(ctx, authority, scope, ActionForget, purpose)
 	if authErr != nil {
-		return PurgeReceipt{}, authErr
+		return PurgeReceipt{}, false, authErr
 	}
 	var receipt PurgeReceipt
+	var saved bool
 	updateErr := e.raw.Update(ctx, scope, func(b Bucket) error {
-		version, readErr := readDocument(b, objectKey("purge", operationID), "purge", &receipt)
+		state, _, readErr := loadPurgeAdvance(b, scope, operationID)
 		if readErr != nil {
 			return readErr
 		}
-		if bindingErr := validatePurgeBinding(receipt, scope, operationID); bindingErr != nil {
-			return bindingErr
-		}
-		var job purgeJobDisk
-		if _, err := readDocument(b, objectKey("purge_job", operationID), "purge-job", &job); err != nil {
-			return err
-		}
-		if err := validateStoredPurge(b, job, receipt); err != nil {
-			return err
-		}
-		if receipt.Batch.Chunk != chunk || receipt.State == PurgeComplete || receipt.State == RevocationCommitted {
+		receipt = state.receipt
+		if !receipt.awaitingChunk(chunk) {
 			return nil
 		}
-		mergeSinkResult(&receipt, status)
+		changed, err := mergeSinkResult(&receipt, status)
+		if err != nil || !changed {
+			return err
+		}
 		if receipt.State == PurgeComplete {
 			if err := finishPurgeJob(b, &receipt); err != nil {
 				return err
@@ -99,50 +87,70 @@ func (e *Engine[P, R, A]) persistSinkResult(
 		if reauthErr := e.reauthorize(ctx, authority, scope, ActionForget, purpose, decision); reauthErr != nil {
 			return reauthErr
 		}
-		return writeDocument(b, objectKey("purge", operationID), "purge", version, receipt)
+		if err := writeDocument(
+			b,
+			objectKey("purge", operationID),
+			"purge",
+			state.receiptVersion,
+			receipt,
+		); err != nil {
+			return err
+		}
+		saved = true
+		return nil
 	})
 	if updateErr != nil {
-		return PurgeReceipt{}, updateErr
+		return PurgeReceipt{}, false, updateErr
 	}
-	return receipt, nil
+	return receipt, saved, nil
 }
 
-func mergeSinkResult(receipt *PurgeReceipt, status SinkResult) {
-	receipt.State = PurgeComplete
-	for index := range receipt.Sinks {
-		current := &receipt.Sinks[index]
-		if current.Name == status.Name && !current.Acknowledged {
-			current.Acknowledged, current.ErrorCode = status.Acknowledged, status.ErrorCode
+func mergeSinkResult(receipt *PurgeReceipt, status SinkResult) (bool, error) {
+	if len(receipt.Sinks) != 0 {
+		index := sinkIndex(receipt.Sinks, status.Name)
+		if index < 0 {
+			return false, ErrSchema
 		}
-		if !current.Acknowledged {
-			if current.ErrorCode == purgeUnsupported || current.ErrorCode == "invalid_ack" {
-				receipt.State = PurgeFailed
-			} else if receipt.State != PurgeFailed {
-				receipt.State = PurgePending
-			}
+		if receipt.Sinks[index].Acknowledged {
+			return false, nil
 		}
+		receipt.Sinks[index] = status
 	}
+	receipt.State = purgeSinkState(receipt.Sinks)
+	return true, nil
 }
 
-// validateStoredPurge correlates progress and active ownership before exposing a receipt.
-func validateStoredPurge(b Bucket, job purgeJobDisk, receipt PurgeReceipt) error {
-	if err := validatePurgeStage(job, receipt); err != nil {
-		return err
+func purgeSinkState(sinks []SinkResult) PurgeState {
+	state := PurgeComplete
+	for _, sink := range sinks {
+		if sink.Acknowledged {
+			continue
+		}
+		if sink.ErrorCode == purgeUnsupported || sink.ErrorCode == "invalid_ack" {
+			return PurgeFailed
+		}
+		state = PurgePending
 	}
-	if receipt.State != PurgeComplete {
-		_, err := boundActivePurge(b, job)
-		return err
+	return state
+}
+
+func sinkIndex(sinks []SinkResult, name string) int {
+	return slices.IndexFunc(sinks, func(s SinkResult) bool { return s.Name == name })
+}
+
+func samePurgeParticipants(sinks []SinkResult, names []string) bool {
+	if len(sinks) != len(names) {
+		return false
 	}
-	var active activePurgeDisk
-	_, err := readDocument(b, "active_purge", "purge-active", &active)
-	if errors.Is(err, ErrNotFound) {
-		return nil
+	// Both lists have already passed uniqueness validation.
+	required := make(map[string]bool, len(names))
+	for _, name := range names {
+		required[name] = true
 	}
-	if err != nil {
-		return err
+	for _, sink := range sinks {
+		if !required[sink.Name] {
+			return false
+		}
 	}
-	if active.Scope != job.Scope || active.OperationID == job.OperationID {
-		return ErrSchema
-	}
-	return nil
+	return true
 }

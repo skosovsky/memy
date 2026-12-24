@@ -950,7 +950,7 @@
     }
   ],
   "external_feature_spec": {
-    "path": "/Users/skosovsky/Library/Mobile Documents/com~apple~CloudDocs/Загрузки/Projects/ai/ai-libs/feature-specs/memy.md",
+    "path": "external/feature-specs/memy.md",
     "sha256": "aa603e1b8b000b27ec26ca05e79c49eadc5ff877aaeeef894e61e572dd813e9b",
     "bytes": 31677,
     "commit_boundary": "Saved outside the memy Git repository; ai-libs is not a Git repository"

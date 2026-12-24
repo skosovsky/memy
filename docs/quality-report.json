@@ -457,7 +457,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 1034
+          "value": 1270
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -638,7 +638,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 1034
+          "value": 1270
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -806,7 +806,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 985
+          "value": 1221
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -974,7 +974,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 985
+          "value": 1221
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -1142,7 +1142,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 993
+          "value": 1229
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -1310,7 +1310,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 993
+          "value": 1229
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -1452,7 +1452,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 2478
+          "value": 3186
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -1594,7 +1594,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 2478
+          "value": 3186
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -1830,7 +1830,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 1848
+          "value": 2320
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -2066,7 +2066,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 1848
+          "value": 2320
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -2302,7 +2302,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 1170
+          "value": 1406
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -2538,7 +2538,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 1170
+          "value": 1406
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -2774,7 +2774,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 2478
+          "value": 3186
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -3010,7 +3010,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "bytes/json-context",
-          "value": 2478
+          "value": 3186
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -3175,7 +3175,7 @@
             "mandatory": true,
             "status": "pass",
             "expected": "full-body-json-bytes\u003c=20000",
-            "observed": "1310",
+            "observed": "1648",
             "evidence": [
               {
                 "code": "bounded-body-observations",
@@ -3208,7 +3208,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "maximum-observed-body-json-bytes",
-          "value": 1310
+          "value": 1648
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -3373,7 +3373,7 @@
             "mandatory": true,
             "status": "pass",
             "expected": "full-body-json-bytes\u003c=20000",
-            "observed": "1310",
+            "observed": "1648",
             "evidence": [
               {
                 "code": "bounded-body-observations",
@@ -3406,7 +3406,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "maximum-observed-body-json-bytes",
-          "value": 1310
+          "value": 1648
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -3584,7 +3584,7 @@
             "mandatory": true,
             "status": "pass",
             "expected": "full-body-json-bytes\u003c=20000",
-            "observed": "1246",
+            "observed": "1577",
             "evidence": [
               {
                 "code": "bounded-body-observations",
@@ -3617,7 +3617,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "maximum-observed-body-json-bytes",
-          "value": 1246
+          "value": 1577
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -3795,7 +3795,7 @@
             "mandatory": true,
             "status": "pass",
             "expected": "full-body-json-bytes\u003c=20000",
-            "observed": "1246",
+            "observed": "1577",
             "evidence": [
               {
                 "code": "bounded-body-observations",
@@ -3828,7 +3828,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "maximum-observed-body-json-bytes",
-          "value": 1246
+          "value": 1577
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -4458,7 +4458,7 @@
             "mandatory": true,
             "status": "pass",
             "expected": "full-body-json-bytes\u003c=20000",
-            "observed": "1246",
+            "observed": "1577",
             "evidence": [
               {
                 "code": "bounded-body-observations",
@@ -4491,7 +4491,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "maximum-observed-body-json-bytes",
-          "value": 1246
+          "value": 1577
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -4673,7 +4673,7 @@
             "mandatory": true,
             "status": "pass",
             "expected": "full-body-json-bytes\u003c=20000",
-            "observed": "1246",
+            "observed": "1577",
             "evidence": [
               {
                 "code": "bounded-body-observations",
@@ -4706,7 +4706,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "maximum-observed-body-json-bytes",
-          "value": 1246
+          "value": 1577
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -4901,7 +4901,7 @@
             "mandatory": true,
             "status": "pass",
             "expected": "full-body-json-bytes\u003c=20000",
-            "observed": "2159",
+            "observed": "2821",
             "evidence": [
               {
                 "code": "bounded-body-observations",
@@ -4934,7 +4934,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "maximum-observed-body-json-bytes",
-          "value": 2159
+          "value": 2821
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -5129,7 +5129,7 @@
             "mandatory": true,
             "status": "pass",
             "expected": "full-body-json-bytes\u003c=20000",
-            "observed": "2159",
+            "observed": "2821",
             "evidence": [
               {
                 "code": "bounded-body-observations",
@@ -5162,7 +5162,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "maximum-observed-body-json-bytes",
-          "value": 2159
+          "value": 2821
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -6407,7 +6407,7 @@
             "mandatory": true,
             "status": "pass",
             "expected": "full-body-json-bytes\u003c=20000",
-            "observed": "1246",
+            "observed": "1577",
             "evidence": [
               {
                 "code": "bounded-body-observations",
@@ -6440,7 +6440,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "maximum-observed-body-json-bytes",
-          "value": 1246
+          "value": 1577
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -6633,7 +6633,7 @@
             "mandatory": true,
             "status": "pass",
             "expected": "full-body-json-bytes\u003c=20000",
-            "observed": "1246",
+            "observed": "1577",
             "evidence": [
               {
                 "code": "bounded-body-observations",
@@ -6666,7 +6666,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "maximum-observed-body-json-bytes",
-          "value": 1246
+          "value": 1577
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -6927,7 +6927,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "final-context-json-bytes",
-          "value": 1043
+          "value": 1279
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -7097,7 +7097,7 @@
             "context_json_bytes": {
               "status": "known",
               "unit": "final-context-json-bytes",
-              "value": 1026
+              "value": 1262
             },
             "canonical_serialized_bytes": {
               "status": "unavailable",
@@ -7267,7 +7267,7 @@
             "context_json_bytes": {
               "status": "known",
               "unit": "final-context-json-bytes",
-              "value": 1043
+              "value": 1279
             },
             "canonical_serialized_bytes": {
               "status": "unavailable",
@@ -7437,7 +7437,7 @@
             "context_json_bytes": {
               "status": "known",
               "unit": "final-context-json-bytes",
-              "value": 1008
+              "value": 1244
             },
             "canonical_serialized_bytes": {
               "status": "unavailable",
@@ -7790,7 +7790,7 @@
             "context_json_bytes": {
               "status": "known",
               "unit": "final-context-json-bytes",
-              "value": 1043
+              "value": 1279
             },
             "canonical_serialized_bytes": {
               "status": "unavailable",
@@ -7974,7 +7974,7 @@
             "context_json_bytes": {
               "status": "known",
               "unit": "final-context-json-bytes",
-              "value": 1043
+              "value": 1279
             },
             "canonical_serialized_bytes": {
               "status": "unavailable",
@@ -8145,7 +8145,7 @@
             "context_json_bytes": {
               "status": "known",
               "unit": "final-context-json-bytes",
-              "value": 1043
+              "value": 1279
             },
             "canonical_serialized_bytes": {
               "status": "unavailable",
@@ -8408,7 +8408,7 @@
         "context_json_bytes": {
           "status": "known",
           "unit": "final-context-json-bytes",
-          "value": 1029
+          "value": 1265
         },
         "canonical_serialized_bytes": {
           "status": "unavailable",
@@ -8578,7 +8578,7 @@
             "context_json_bytes": {
               "status": "known",
               "unit": "final-context-json-bytes",
-              "value": 1026
+              "value": 1262
             },
             "canonical_serialized_bytes": {
               "status": "unavailable",
@@ -8748,7 +8748,7 @@
             "context_json_bytes": {
               "status": "known",
               "unit": "final-context-json-bytes",
-              "value": 1029
+              "value": 1265
             },
             "canonical_serialized_bytes": {
               "status": "unavailable",
@@ -8918,7 +8918,7 @@
             "context_json_bytes": {
               "status": "known",
               "unit": "final-context-json-bytes",
-              "value": 994
+              "value": 1230
             },
             "canonical_serialized_bytes": {
               "status": "unavailable",
@@ -9271,7 +9271,7 @@
             "context_json_bytes": {
               "status": "known",
               "unit": "final-context-json-bytes",
-              "value": 1029
+              "value": 1265
             },
             "canonical_serialized_bytes": {
               "status": "unavailable",
@@ -9455,7 +9455,7 @@
             "context_json_bytes": {
               "status": "known",
               "unit": "final-context-json-bytes",
-              "value": 1029
+              "value": 1265
             },
             "canonical_serialized_bytes": {
               "status": "unavailable",
@@ -9626,7 +9626,7 @@
             "context_json_bytes": {
               "status": "known",
               "unit": "final-context-json-bytes",
-              "value": 1029
+              "value": 1265
             },
             "canonical_serialized_bytes": {
               "status": "unavailable",

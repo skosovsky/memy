@@ -1,8 +1,8 @@
 # Repository verification
 
-Make invokes standard Go commands and golangci-lint directly. Modules are discovered
+Make uses Go, golangci-lint and Python 3 (standard library). Modules are discovered
 from go.mod files, excluding hidden directories and vendor. All commands use
-GOWORK=off. There is no aggregate check target or tool version validation target.
+GOWORK=off. Test discovery and release archive checks require Python 3.9 or newer.
 
 | Command | Scope |
 |---|---|
@@ -11,6 +11,7 @@ GOWORK=off. There is no aggregate check target or tool version validation target
 | `make test-integration` | Files with integration build tag; execute TestIntegration… functions only. |
 | `make test-e2e` | Files with e2e build tag; execute TestE2E… functions only. |
 | `make test-live` | Files with live build tag; execute TestLive… functions only, including paid calls. |
+| `make vuln` | Check govulncheck v1.11.0 and database timestamp, then scan every module. |
 | `make lint` | Formatting diff and lint without rewriting files. |
 | `make fix` | Go fix, formatting and lint fixes; modifies files. |
 | `make fuzz` | Every discovered fuzz function separately, 30 seconds per function. |
@@ -26,8 +27,13 @@ GOWORK=off go test -race -tags=e2e -run '^TestE2E' ./...
 ```
 
 Recipes use tools from PATH and explicitly propagate command failures.
-Tool versions are pinned in CI, not enforced by Make. CI and source release gates
-run lint, fresh unit tests, integration and e2e sequentially.
+CI runs lint, unit, integration and e2e. Install the pinned scanner with
+`go install golang.org/x/vuln/cmd/govulncheck@v1.11.0` before unit tests.
+The scanner test uses a synthetic offline database. For a release, run the
+[full matrix](release/runbook.md) on source and review the candidate log.
+Each test profile lists available tests by package and reports JSON events.
+Check `skip` events against the preceding test output. A tagged-only test
+outside the profile prefix fails discovery. Coverage files are temporary.
 
 ## Project content
 
@@ -36,6 +42,47 @@ All discovered modules are tested and published; module paths follow github.com/
 
 SQLite requires CGO_ENABLED=1 and a C compiler. Cross-process fencing uses integration; TCP checkpoint recovery and consumer lifecycle use e2e. Consumer compatibility uses integration with pinned ragy/contexty/toolsy dependencies and a local root replace.
 
-Candidate integration checks construct artifacts for every module and remove internal replaces only in a temporary copy. Published e2e checks use memy v0.3.1 by default, checksum verification and an isolated module cache. MEMY_REF selects an explicit published version. Network/tool failures fail selected profiles. No Docker, PDF runtime, Python, sibling checkout or go.work is required.
+Candidate integration checks construct artifacts for every module and remove internal replaces only in a temporary copy. Published e2e checks use memy v0.4.2 by default, checksum verification and an isolated module cache. MEMY_REF selects an explicit published version. Network/tool failures fail selected profiles. No Docker, PDF runtime, sibling checkout or go.work is required.
 
 Live-provider tests are currently absent. Historical benchmark reports remain archived; their retired Python generators are not supported tooling.
+
+## Artifact profiles
+
+`testdata/consumer/revisions.json` is a historical fixture from the
+[issue 1 review](reviews/issue-1/matrix.md). Its ragy v0.8.0, contexty v0.13.2
+and toolsy v0.18.0 commits document that run. Current artifact checks read
+the pins from the selected consumer ZIP's go.mod.
+
+The published profile resolves the root, integration/consumer and tools at
+v0.4.2 by default. MEMY_REF selects a single published version of all three.
+Use the lifecycle example from that root archive and copy the corresponding
+consumer archive recursively to a writable temporary directory. Its manifest
+defines the expected dependency versions. Never modify a module cache entry.
+
+The candidate profile exports indexed source, prepares internal requirements
+and builds a file proxy. Development uses a relative replace only in the working
+consumer. Both external profiles reject replacements, require exact internal
+versions and compare package names and test identities, including all eight
+baseline scenarios. A missing package, renamed scenario, failed or skipped
+test or unavailable artifact fails the profile. The candidate profile also builds a
+program from an empty module for each of integration/consumer/ragy and
+integration/consumer/contexty and fails if one brings in the other, toolsy or
+the SQLite driver. It also runs a copy of examples/domain in an external module
+with cgo disabled. An explicit MEMY_CANDIDATE
+must contain all three modules. An indexed checkout also rejects unindexed
+Go sources in otherwise ignored packages such as dist. The check walks
+the filesystem, including native sources and headers, explicitly imported
+hidden packages and nested Git checkouts. It excludes Git metadata and the
+repository's local .cursor/tasks evidence. For packages with `//go:embed`,
+`go list -test` resolves package, internal test and external test patterns with and without race detection in
+each local profile. Every matched file must be indexed, including ignored
+files and resources with arbitrary extensions.
+Each candidate ZIP must include every file of its module except Git metadata.
+Nested modules are checked separately. Keep resources outside vendor trees
+because module ZIP construction can omit them. The default test file inventory
+uses Go's JSON output to preserve spaces in filenames. Tagged-only consumer
+tests must use the TestIntegration or TestE2E prefix of their profile.
+The archive and Make use scripts/discovery.go to distinguish a runnable
+TestMain(*testing.T) from the TestMain(*testing.M) entry point. Executable
+examples, fuzz tests and benchmarks confined to these tagged profiles also
+fail discovery when their names fall outside the selected filter.

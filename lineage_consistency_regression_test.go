@@ -38,12 +38,16 @@ func reviewedLineageCase(t *testing.T, backend, fault string) {
 	}
 	receipt := f.commit(t, f.acceptedRequest(t, "commit-derived", "derived", 0, proposal, memy.Append))
 	index := reference.NewIndex[string]("index", nil)
-	if stageErr := index.Stage(context.Background(), f.scope, memy.Candidate{
+	if stageErr := index.Stage(context.Background(), memy.EpochFence{Scope: f.scope, Epoch: 0}, memy.Candidate{
 		RecordID: receipt.RecordID, Revision: receipt.Revision, Score: memy.ScoreOf(1),
 	}); stageErr != nil {
 		t.Fatal(stageErr)
 	}
-	if ackErr := index.Acknowledge(context.Background(), receipt.Visibility); ackErr != nil {
+	if ackErr := index.Acknowledge(
+		context.Background(),
+		memy.EpochFence{Scope: f.scope, Epoch: 0},
+		receipt.Visibility,
+	); ackErr != nil {
 		t.Fatal(ackErr)
 	}
 	// Act: privileged fault changes only canonical runtime lineage, keeping proposal/digest intact.

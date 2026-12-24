@@ -27,7 +27,7 @@ func (c *observedWaitContext) Done() <-chan struct{} {
 func TestCancellationDuringVisibilityWaitPreservesCanonicalCommit(t *testing.T) {
 	// Arrange: committed data exists, but the requested index token is pending.
 	f, index, summary := withSinks(t)
-	receipt, _ := staged(t, f, index, summary)
+	receipt, fence := staged(t, f, index, summary)
 	base, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	ctx := &observedWaitContext{Context: base, entered: make(chan struct{}), once: sync.Once{}}
@@ -49,7 +49,7 @@ func TestCancellationDuringVisibilityWaitPreservesCanonicalCommit(t *testing.T) 
 	cancel()
 	waitErr := <-done
 	canonical, canonicalErr := f.engine.Get(context.Background(), f.actor, f.scope, "timezone", memy.ReadOptions{})
-	ackErr := index.Acknowledge(context.Background(), receipt.Visibility)
+	ackErr := index.Acknowledge(context.Background(), fence, receipt.Visibility)
 	// Assert: canceled observation has no rollback effect on canonical or index input.
 	if !errors.Is(waitErr, context.Canceled) || canonicalErr != nil || canonical.Revision != receipt.Revision ||
 		ackErr != nil {

@@ -20,6 +20,11 @@ type SweepResult struct {
 	BudgetCharged int
 	Complete      bool
 }
+type activeSweepDisk struct {
+	Scope       Scope  `json:"scope"`
+	OperationID string `json:"operation_id"`
+}
+
 type sweepJobDisk struct {
 	Scope          Scope  `json:"scope"`
 	OperationID    string `json:"operation_id"`
@@ -32,7 +37,7 @@ type sweepJobDisk struct {
 }
 
 func activeSweepGate(b Bucket, scope Scope) error {
-	var active activePurgeDisk
+	var active activeSweepDisk
 	_, err := readDocument(b, "active_sweep", "sweep-active", &active)
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -46,7 +51,7 @@ func activeSweepGate(b Bucket, scope Scope) error {
 	return errors.Join(ErrRevoked, ErrMaintenance)
 }
 func boundActiveSweep(b Bucket, job sweepJobDisk) (Version, error) {
-	var active activePurgeDisk
+	var active activeSweepDisk
 	version, err := readDocument(b, "active_sweep", "sweep-active", &active)
 	if errors.Is(err, ErrNotFound) {
 		return 0, ErrSchema
@@ -81,7 +86,7 @@ func (e *Engine[P, R, A]) Sweep(
 	}
 	var result SweepResult
 	for result.BudgetCharged < request.Limit && !result.Complete {
-		var pending string
+		var pending PurgeReceipt
 		var delta SweepResult
 		err = e.raw.Update(ctx, scope, func(b Bucket) error {
 			return e.sweepStep(ctx, b, authority, scope, purpose, request, decision, plan, &delta, &pending)
@@ -92,7 +97,7 @@ func (e *Engine[P, R, A]) Sweep(
 		result.BudgetCharged += delta.BudgetCharged
 		result.ExpiredProposals += delta.ExpiredProposals
 		result.Complete = delta.Complete
-		if pending != "" {
+		if pending.Batch.OperationID != "" {
 			stop, continuationErr := e.continueSweepPurge(ctx, authority, scope, purpose, request, &result, pending)
 			if continuationErr != nil {
 				return result, continuationErr
@@ -115,7 +120,7 @@ func (e *Engine[P, R, A]) sweepStep(
 	decision Decision,
 	plan string,
 	result *SweepResult,
-	pending *string,
+	pending *PurgeReceipt,
 ) error {
 	var err error
 	key := objectKey("sweep_job", request.OperationID)
@@ -154,7 +159,7 @@ func (e *Engine[P, R, A]) sweepStep(
 			return purgeErr
 		}
 	}
-	if *pending == "" {
+	if pending.Batch.OperationID == "" {
 		if scanErr := e.scanSweep(
 			ctx,
 			b,
@@ -213,7 +218,7 @@ func (e *Engine[P, R, A]) beginSweep(
 		"active_sweep",
 		"sweep-active",
 		active.Version,
-		activePurgeDisk{scope, request.OperationID},
+		activeSweepDisk{scope, request.OperationID},
 	); err != nil {
 		return err
 	}
@@ -230,34 +235,19 @@ func (e *Engine[P, R, A]) beginSweep(
 	return nil
 }
 
-func sweepPendingPurge(b Bucket, scope Scope, job *sweepJobDisk, active activePurgeDisk, pending *string) error {
-	var receipt PurgeReceipt
-	_, err := readDocument(b, objectKey("purge", job.PurgeOperation), "purge", &receipt)
+func sweepPendingPurge(b Bucket, scope Scope, job *sweepJobDisk, active activePurgeDisk, pending *PurgeReceipt) error {
+	state, _, err := loadPurgeAdvance(b, scope, job.PurgeOperation)
 	if err != nil {
 		return err
 	}
-	if guardErr := validatePurgeBinding(receipt, scope, job.PurgeOperation); guardErr != nil {
-		return guardErr
-	}
-	var purgeJob purgeJobDisk
-	if _, guardErr := readDocument(
-		b,
-		objectKey("purge_job", job.PurgeOperation),
-		"purge-job",
-		&purgeJob,
-	); guardErr != nil {
-		return guardErr
-	}
-	if guardErr := validatePurgeStage(purgeJob, receipt); guardErr != nil {
-		return guardErr
-	}
+	receipt := state.receipt
 	if receipt.State == PurgeComplete {
 		if active.OperationID == job.PurgeOperation {
 			return ErrSchema
 		}
 		job.PurgeOperation = ""
 	} else {
-		*pending = job.PurgeOperation
+		*pending = receipt
 	}
 	return nil
 }
@@ -273,7 +263,7 @@ func (e *Engine[P, R, A]) scanSweep(
 	job *sweepJobDisk,
 	activeVersion Version,
 	result *SweepResult,
-	pending *string,
+	pending *PurgeReceipt,
 ) error {
 	var err error
 
@@ -325,7 +315,7 @@ func (e *Engine[P, R, A]) sweepEntry(
 	decision Decision,
 	job *sweepJobDisk,
 	entry Entry,
-	pending *string,
+	pending *PurgeReceipt,
 ) error {
 	switch job.Phase {
 	case lifecyclePhaseRecords:
@@ -349,7 +339,7 @@ func (e *Engine[P, R, A]) sweepRecordsEntry(
 	decision Decision,
 	job *sweepJobDisk,
 	entry Entry,
-	pending *string,
+	pending *PurgeReceipt,
 ) error {
 	var err error
 	target, expired, err := e.expiredRecord(ctx, b, scope, e.config.Clock.Now(), entry)
@@ -377,11 +367,10 @@ func (e *Engine[P, R, A]) sweepRecordsEntry(
 		if err != nil {
 			return err
 		}
-		if err = e.beginPurge(ctx, b, authority, scope, purpose, decision, req, dg); err != nil {
+		if err = e.beginPurge(ctx, b, authority, scope, purpose, decision, req, dg, pending); err != nil {
 			return err
 		}
 		job.PurgeOperation = op
-		*pending = op
 	}
 	job.After = entry.Key
 	return nil
@@ -397,7 +386,7 @@ func (e *Engine[P, R, A]) sweepProposalsEntry(
 	_ Decision,
 	job *sweepJobDisk,
 	entry Entry,
-	_ *string,
+	_ *PurgeReceipt,
 ) error {
 	var err error
 	var proposal proposalDisk
@@ -436,7 +425,7 @@ func (e *Engine[P, R, A]) sweepOriginEntry(
 	_ Decision,
 	job *sweepJobDisk,
 	entry Entry,
-	_ *string,
+	_ *PurgeReceipt,
 ) error {
 	var err error
 	var proposal proposalDisk
@@ -500,9 +489,10 @@ func (e *Engine[P, R, A]) continueSweepPurge(
 	purpose string,
 	request SweepRequest,
 	result *SweepResult,
-	pending string,
+	pending PurgeReceipt,
 ) (bool, error) {
 	if result.BudgetCharged >= request.Limit {
+		result.Records = append(result.Records, pending)
 		return true, nil
 	}
 	receipt, used, err := e.advancePurge(
@@ -511,7 +501,7 @@ func (e *Engine[P, R, A]) continueSweepPurge(
 		scope,
 		purpose,
 		ForgetRequest{
-			OperationID:   pending,
+			OperationID:   pending.Batch.OperationID,
 			Selector:      Selector{Kind: "", ID: ""},
 			Expected:      nil,
 			Reason:        "",
@@ -521,18 +511,16 @@ func (e *Engine[P, R, A]) continueSweepPurge(
 		},
 	)
 	if err != nil {
+		result.Records = append(result.Records, pending)
 		return false, err
 	}
 	result.BudgetCharged += used
 	if receipt.State != RevocationCommitted {
 		budget := request.Limit - result.BudgetCharged
-		finished, confirmed, finishErr := e.finishPurge(ctx, authority, scope, purpose, pending, budget)
+		finished, confirmed, finishErr := e.finishPurge(ctx, authority, scope, purpose, receipt, budget)
 		if finishErr != nil {
 			result.BudgetCharged += confirmed
-			if finished.Batch.OperationID != "" {
-				receipt = finished
-			}
-			result.Records = append(result.Records, receipt)
+			result.Records = append(result.Records, finished)
 			return false, finishErr
 		}
 		receipt = finished
@@ -547,7 +535,7 @@ func (e *Engine[P, R, A]) continueSweepPurge(
 }
 
 func validateCompletedSweepFence(b Bucket, scope Scope, job sweepJobDisk) error {
-	var active activePurgeDisk
+	var active activeSweepDisk
 	_, pointerErr := readDocument(b, "active_sweep", "sweep-active", &active)
 	if pointerErr != nil && !errors.Is(pointerErr, ErrNotFound) {
 		return pointerErr

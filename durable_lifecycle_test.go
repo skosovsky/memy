@@ -123,7 +123,7 @@ func durableForgetStage(t *testing.T, stage sqlite.Stage) {
 		t.Fatal(transactionErr)
 	}
 	committed, fence := staged(t, f, index, summary)
-	if err := index.Acknowledge(context.Background(), committed.Visibility); err != nil {
+	if err := index.Acknowledge(context.Background(), fence, committed.Visibility); err != nil {
 		t.Fatal(err)
 	}
 	request := memy.ForgetRequest{

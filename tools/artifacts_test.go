@@ -3,17 +3,19 @@
 package tools_test
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
@@ -22,68 +24,27 @@ import (
 
 const modulePath = "github.com/skosovsky/memy"
 
-func artifactProxy(t *testing.T, source, version, proxy string) []string {
-	t.Helper()
-	dirs := strings.Fields(mustRun(t, source, nil, "make", "--no-print-directory", "-s", "modules"))
-	paths := make([]string, 0, len(dirs))
-	for _, dir := range dirs {
-		base := filepath.Join(source, dir)
-		data := read(t, filepath.Join(base, "go.mod"))
-		manifest, err := modfile.Parse("go.mod", data, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		path := manifest.Module.Mod.Path
-		paths = append(paths, path)
-		for _, r := range manifest.Replace {
-			if strings.HasPrefix(r.Old.Path, "github.com/skosovsky/memy") {
-				t.Fatalf("development replacement in %s", path)
-			}
-		}
-		for _, r := range manifest.Require {
-			if strings.HasPrefix(r.Mod.Path, "github.com/skosovsky/memy") && r.Mod.Version != version {
-				t.Fatalf("wrong candidate dependency %s", r.Mod)
-			}
-		}
-		escaped, err := module.EscapePath(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		target := filepath.Join(proxy, escaped, "@v")
-		var archive bytes.Buffer
-		if err := modzip.CreateFromDir(&archive, module.Version{Path: path, Version: version}, base); err != nil {
-			t.Fatal(err)
-		}
-		checkModuleArchive(t, archive.Bytes(), path, version, dir, dirs)
-		write(t, filepath.Join(target, version+".zip"), archive.Bytes())
-		write(t, filepath.Join(target, version+".mod"), data)
-		write(
-			t,
-			filepath.Join(target, version+".info"),
-			fmt.Appendf(nil, `{"Version":%q,"Time":"2026-01-01T00:00:00Z"}`, version),
-		)
-		write(t, filepath.Join(target, "list"), []byte(version+"\n"))
-	}
-	return paths
-}
-
-func consume(t *testing.T, source, version string, env []string, paths []string) {
+func consume(t *testing.T, version string, env []string, paths []string) {
 	t.Helper()
 	dir := t.TempDir()
-	mustRun(t, dir, env, "go", "mod", "init", "example.invalid/releaseconsumer")
+	mustRun(t, dir, env, goBinary(), "mod", "init", "example.invalid/releaseconsumer")
 	for _, path := range paths {
-		mustRun(t, dir, env, "go", "mod", "edit", "-require="+path+"@"+version)
+		mustRun(t, dir, env, goBinary(), "mod", "edit", "-require="+path+"@"+version)
+	}
+	archives := map[string]string{}
+	for _, path := range paths {
+		archives[path] = unpack(t, dir, env, path, version)
 	}
 	imports := map[string]bool{}
 	for _, path := range paths {
 		// Compile library, executable and test-only modules without running repository tests.
-		mustRun(t, dir, env, "go", "test", "-mod=mod", "-run=^$", path+"/...")
+		mustRun(t, dir, env, goBinary(), "test", "-mod=mod", "-run=^$", path+"/...")
 		packages := strings.FieldsSeq(
 			mustRun(
 				t,
 				dir,
 				env,
-				"go",
+				goBinary(),
 				"list",
 				"-mod=mod",
 				"-f",
@@ -104,24 +65,25 @@ func consume(t *testing.T, source, version string, env []string, paths []string)
 	}
 	code.WriteString(")\n")
 	write(t, filepath.Join(dir, "consumer.go"), []byte(code.String()))
-	mustRun(t, dir, env, "go", "mod", "tidy")
+	mustRun(t, dir, env, goBinary(), "mod", "tidy")
 	// Tidy removes modules containing only commands/tests; still verify their exact versions.
 	for _, path := range paths {
-		mustRun(t, dir, env, "go", "mod", "edit", "-require="+path+"@"+version)
+		mustRun(t, dir, env, goBinary(), "mod", "edit", "-require="+path+"@"+version)
 	}
-	mustRun(t, dir, env, "go", "mod", "download")
+	mustRun(t, dir, env, goBinary(), "mod", "download")
 	checkResolvedModules(t, dir, env, paths, version)
-	mustRun(t, dir, env, "go", "test", "-race", "-count=1", "./...")
-	mustRun(t, dir, env, "go", "build", "./...")
+	mustRun(t, dir, env, goBinary(), "test", "-race", "-count=1", "./...")
+	mustRun(t, dir, env, goBinary(), "build", "./...")
 	// Execute the repository onboarding against artifacts, not local source replacements.
-	example := read(t, filepath.Join(source, "examples/lifecycle/main.go"))
+	example := read(t, filepath.Join(archives[modulePath], "examples/lifecycle/main.go"))
 	write(t, filepath.Join(dir, "cmd/demo/main.go"), example)
-	mustRun(t, dir, env, "go", "run", "./cmd/demo")
+	mustRun(t, dir, env, goBinary(), "run", "./cmd/demo")
+	verifyConsumer(t.Context(), t, archives[modulePath+"/integration/consumer"], version, env)
 }
 
 func checkResolvedModules(t *testing.T, dir string, env []string, paths []string, version string) {
 	t.Helper()
-	listed := mustRun(t, dir, env, "go", "list", "-m", "-json", "all")
+	listed := mustRun(t, dir, env, goBinary(), "list", "-m", "-json", "all")
 	decoder := json.NewDecoder(strings.NewReader(listed))
 	seen := map[string]bool{}
 	for decoder.More() {
@@ -147,212 +109,86 @@ func checkResolvedModules(t *testing.T, dir string, env []string, paths []string
 	}
 }
 
-func TestIntegrationReleaseArtifacts(t *testing.T) {
-	// By default, validate a disposable candidate; environment inputs allow manual candidate inspection.
-	source := os.Getenv("MEMY_CANDIDATE")
-	version := os.Getenv("MEMY_RELEASE_VERSION")
-	proxy := os.Getenv("MEMY_ARTIFACT_PROXY")
-	if source == "" {
-		source = sourceCandidate(t, rootDir(t))
-		version = "v0.0.999"
-	}
-	if version == "" {
-		t.Fatal("candidate version missing")
-	}
-	if proxy == "" {
-		proxy = filepath.Join(t.TempDir(), "proxy")
-	}
-	// Arrange: standard x/mod artifact construction; no homemade ZIP format.
-	paths := artifactProxy(t, source, version, proxy)
-	uri := (&url.URL{Scheme: "file", Path: filepath.ToSlash(proxy)}).String()
-	env := []string{
-		"GOENV=off",
-		"GOFLAGS=-modcacherw",
-		"GOPROXY=" + uri + ",https://proxy.golang.org",
-		"GONOPROXY=none",
-		"GONOSUMDB=github.com/skosovsky/memy,github.com/skosovsky/memy/*",
-		"GOSUMDB=sum.golang.org",
-		"GOMODCACHE=" + filepath.Join(t.TempDir(), "modcache"),
-	}
-	// Act / Assert: actual external Go resolution, compilation and executable example.
-	consume(t, source, version, env, paths)
-	verifyConsumer(t.Context(), t, source, version, uri+",https://proxy.golang.org", true)
-}
-
-func sourceCandidate(t *testing.T, root string) string {
+// Each profile is derived from the selected immutable module archives.
+func unpack(t *testing.T, work string, env []string, path, version string) string {
 	t.Helper()
+	raw := mustRun(t, work, env, goBinary(), "mod", "download", "-json", path+"@"+version)
+	var fetched struct {
+		Path    string `json:"Path"`
+		Version string `json:"Version"`
+		Zip     string `json:"Zip"`
+	}
+	if err := json.Unmarshal([]byte(raw), &fetched); err != nil {
+		t.Fatal(err)
+	}
+	if fetched.Path != path || fetched.Version != version || fetched.Zip == "" {
+		t.Fatalf("unexpected download %s %s", fetched.Path, fetched.Version)
+	}
 	target := filepath.Join(t.TempDir(), "source")
-	// Export tracked current files, preserving edits under test but never ignored/untracked payload.
-	for name := range strings.SplitSeq(mustRun(t, root, nil, "git", "ls-files", "-z"), "\x00") {
-		if name == "" {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(root, name))
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		write(t, filepath.Join(target, name), data)
+	if err := modzip.Unzip(target, module.Version{Path: path, Version: version}, fetched.Zip); err != nil {
+		t.Fatal(err)
 	}
-	for dir := range strings.FieldsSeq(mustRun(t, target, nil, "make", "--no-print-directory", "-s", "modules")) {
-		rewriteFixtureManifest(t, filepath.Join(target, dir))
+	manifest, err := modfile.Parse("go.mod", read(t, filepath.Join(target, "go.mod")), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-
+	if manifest.Module.Mod.Path != path || len(manifest.Replace) > 0 {
+		t.Fatalf("invalid published manifest %s", path)
+	}
+	for _, req := range manifest.Require {
+		if internalPath(req.Mod.Path) &&
+			req.Mod.Version != version {
+			t.Fatalf("internal dependency %s in %s", req.Mod, path)
+		}
+	}
 	return target
 }
 
-func TestE2EPublishedRelease(t *testing.T) {
-	version := os.Getenv("MEMY_REF")
-	baseline := version == "" || version == "v0.3.1"
-	if version == "" {
-		version = "v0.3.1"
-	} // Explicit published baseline; an environment override selects another version.
-	root := rootDir(t)
-	dirs := strings.Fields(mustRun(t, root, nil, "make", "--no-print-directory", "-s", "modules"))
-	if baseline {
-		// v0.3.1 predates publication of tooling and consumer modules.
-		dirs = dirs[:1]
-	}
-
-	paths := make([]string, 0, len(dirs))
-	for _, dir := range dirs {
-		m, err := modfile.Parse("go.mod", read(t, filepath.Join(root, dir, "go.mod")), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		paths = append(paths, m.Module.Mod.Path)
-	}
-	env := []string{
-		"GOENV=off",
-		"GOFLAGS=-modcacherw",
-		"GOPROXY=https://proxy.golang.org",
-		"GONOPROXY=none",
-		"GONOSUMDB=",
-		"GOSUMDB=sum.golang.org",
-		"GOMODCACHE=" + filepath.Join(t.TempDir(), "modcache"),
-	}
-	consume(t, root, version, env, paths)
-	verifyConsumer(t.Context(), t, root, version, "https://proxy.golang.org", false)
-}
-
-func rewriteFixtureManifest(t *testing.T, base string) {
-	t.Helper()
-	path := filepath.Join(base, "go.mod")
-	m, err := modfile.Parse(path, read(t, path), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, r := range m.Require {
-		if strings.HasPrefix(r.Mod.Path, "github.com/skosovsky/memy") {
-			if err = m.AddRequire(r.Mod.Path, "v0.0.999"); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	for _, r := range append([]*modfile.Replace(nil), m.Replace...) {
-		if strings.HasPrefix(r.Old.Path, "github.com/skosovsky/memy") {
-			if err = m.DropReplace(r.Old.Path, r.Old.Version); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	data, err := m.Format()
-	if err != nil {
-		t.Fatal(err)
-	}
-	write(t, path, data)
-}
-
-func consumerCopy(t *testing.T, root, version string) string {
+func verifyConsumer(ctx context.Context, t *testing.T, source, version string, env []string) {
 	t.Helper()
 	dir := t.TempDir()
-	entries, err := os.ReadDir(filepath.Join(root, "integration", "consumer"))
-	if err != nil {
+	if err := os.CopyFS(dir, os.DirFS(source)); err != nil {
 		t.Fatal(err)
 	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if name != "go.mod" && name != "go.sum" && !strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(root, "integration", "consumer", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if name == "go.mod" {
-			data = consumerManifest(t, data, version)
-		}
-		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return dir
-}
-
-func verifyConsumer(ctx context.Context, t *testing.T, root, version, proxy string, local bool) {
-	t.Helper()
-	dir := consumerCopy(t, root, version)
-	env := []string{
-		"GOWORK=off", "GOENV=off", "GOFLAGS=-modcacherw",
-		"GOPROXY=" + proxy,
-		"GOMODCACHE=" + t.TempDir(),
-		"GOSUMDB=sum.golang.org",
-		"GOPRIVATE=none",
-		"GONOPROXY=none",
-		"GONOSUMDB=none",
-	}
-	if local {
-		env = append(env, "GONOSUMDB="+modulePath+","+modulePath+"/*")
-	}
+	pinned := pinnedVersions(t, source, version)
 	mustGoContext(ctx, t, dir, env, "mod", "tidy")
-	checkResolvedGraph(ctx, t, dir, env, version)
-	out := mustGoContext(
-		ctx,
-		t,
-		dir,
-		env,
-		"test",
-		"-json",
-		"-tags=integration,e2e",
-		"-run=^(TestIntegration|TestE2E)",
-		"-mod=readonly",
-		"-race",
-		"-count=1",
-		"-timeout=2m",
-		"./...",
-	)
-	assertConsumerTests(t, out)
-}
-
-func consumerManifest(t *testing.T, data []byte, version string) []byte {
-	t.Helper()
-	parsed, err := modfile.Parse("go.mod", data, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, replacement := range parsed.Replace {
-		if dropErr := parsed.DropReplace(replacement.Old.Path, replacement.Old.Version); dropErr != nil {
-			t.Fatal(dropErr)
+	checkResolvedGraph(ctx, t, dir, env, version, pinned)
+	for _, tag := range []string{"integration", "e2e"} {
+		prefix := "TestIntegration"
+		if tag == "e2e" {
+			prefix = "TestE2E"
 		}
+		expected := inventory(t, source, env, tag, prefix)
+		out := mustGoContext(
+			ctx,
+			t,
+			dir,
+			env,
+			"test",
+			"-json",
+			"-tags="+tag,
+			"-run=^"+prefix,
+			"-race",
+			"-count=1",
+			"-timeout=30m",
+			"./...",
+		)
+		if err := compareEvents(expected, out); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%s %s: %v", version, tag, slices.Sorted(maps.Keys(expected)))
 	}
-	if addErr := parsed.AddRequire(modulePath, version); addErr != nil {
-		t.Fatal(addErr)
-	}
-	data, err = parsed.Format()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data
 }
 
-func checkResolvedGraph(ctx context.Context, t *testing.T, dir string, env []string, version string) {
+func checkResolvedGraph(
+	ctx context.Context,
+	t *testing.T,
+	dir string,
+	env []string,
+	version string,
+	pinned map[string]string,
+) {
 	t.Helper()
-	pinned := pinnedVersions(t, version)
 	graph := mustGoContext(ctx, t, dir, env, "list", "-m", "-json", "all")
 	decoder := json.NewDecoder(strings.NewReader(graph))
 	found := false
@@ -381,7 +217,7 @@ func checkResolvedGraph(ctx context.Context, t *testing.T, dir string, env []str
 		}
 		if item.Path == modulePath {
 			found = true
-			mustGoContext(ctx, t, item.Dir, env, "build", "-mod=readonly", "./...")
+
 			if item.Version != version {
 				t.Fatalf("resolved %s instead of %s", item.Version, version)
 			}
@@ -395,9 +231,9 @@ func checkResolvedGraph(ctx context.Context, t *testing.T, dir string, env []str
 	}
 }
 
-func pinnedVersions(t *testing.T, version string) map[string]string {
+func pinnedVersions(t *testing.T, source, version string) map[string]string {
 	t.Helper()
-	data, readErr := os.ReadFile(filepath.Join(rootDir(t), "integration", "consumer", "go.mod"))
+	data, readErr := os.ReadFile(filepath.Join(source, "go.mod"))
 	if readErr != nil {
 		t.Fatal(readErr)
 	}
@@ -409,70 +245,193 @@ func pinnedVersions(t *testing.T, version string) map[string]string {
 	for _, requirement := range manifest.Require {
 		pinned[requirement.Mod.Path] = requirement.Mod.Version
 	}
-	pinned[modulePath] = version
+	if pinned[modulePath] != version {
+		t.Fatalf("missing or incorrect root requirement: %q, want %s", pinned[modulePath], version)
+	}
 	return pinned
 }
 
 func mustGoContext(ctx context.Context, t *testing.T, dir string, env []string, args ...string) string {
 	t.Helper()
-	out, err := commandContext(ctx, t, dir, env, "go", args...)
+	out, err := commandContext(ctx, t, dir, env, goBinary(), args...)
 	if err != nil {
 		t.Fatalf("go %v: %v\n%s", args, err, out)
 	}
 	return strings.TrimSpace(out)
 }
 
-func checkModuleArchive(t *testing.T, data []byte, path, version, dir string, dirs []string) {
-	t.Helper()
-	archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		t.Fatal(err)
+const consumerPath = modulePath + "/integration/consumer"
+
+func requiredScenarios(prefix string) []string {
+	names := []string{
+		"TestIntegrationRagyToMemyScopedBoundedCancellation",
+		"TestIntegrationRagyArtifactToContexty",
+		"TestIntegrationMemyProjectionEnvelopeToContexty",
+		"TestIntegrationToolkitsCompileSameGraph",
+		"TestIntegrationContextyCompileHostMaterialization",
+		"TestIntegrationContextyRemoveHostMappedMemoryArtifact",
+		"TestE2ECanonicalRecallProjectedRagyContextyForget",
+		"TestE2EPersistentCompiledContextManagedForget",
 	}
-	prefix := path + "@" + version + "/"
-	for _, entry := range archive.File {
-		if !strings.HasPrefix(entry.Name, prefix) {
-			t.Fatalf("unexpected artifact path: %s", entry.Name)
-		}
-		name := strings.TrimPrefix(entry.Name, prefix)
-		for _, child := range dirs {
-			relative, err := filepath.Rel(dir, child)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if relative == "." || relative == ".." || strings.HasPrefix(relative, "../") {
-				continue
-			}
-			if strings.HasPrefix(name, filepath.ToSlash(relative)+"/") {
-				t.Fatalf("nested module included in %s: %s", path, name)
-			}
+	var selected []string
+	for _, name := range names {
+		if strings.HasPrefix(name, prefix) {
+			selected = append(selected, consumerPath+"#"+name)
 		}
 	}
+	return selected
 }
 
-func assertConsumerTests(t *testing.T, output string) {
+func inventory(t *testing.T, source string, env []string, tag, prefix string) map[string]bool {
 	t.Helper()
-	decoder := json.NewDecoder(strings.NewReader(output))
-	passed := 0
-	for {
-		var event struct {
-			Action string `json:"Action"`
-			Test   string `json:"Test"`
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS(source)); err != nil {
+		t.Fatal(err)
+	}
+	expected := map[string]bool{}
+	ordinary := ordinaryFiles(t, dir, env)
+	packages := mustRun(t, dir, env, goBinary(), "list", "-json", "-mod=mod", "-race", "-tags="+tag, "./...")
+	dec := json.NewDecoder(strings.NewReader(packages))
+	for dec.More() {
+		var pkg struct {
+			ImportPath string `json:"ImportPath"`
 		}
-		err := decoder.Decode(&event)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
+		if err := dec.Decode(&pkg); err != nil {
 			t.Fatal(err)
 		}
-		if event.Action == "pass" &&
-			(strings.HasPrefix(event.Test, "TestIntegration") || strings.HasPrefix(event.Test, "TestE2E")) &&
-			!strings.Contains(event.Test, "/") {
-			passed++
+		expected[pkg.ImportPath] = true
+	}
+	for _, row := range declaredScenarios(t, packages) {
+		pkg, name, file := row[0], row[1], row[2]
+		if !ordinary[pkg+"/"+file] {
+			if err := checkTaggedName(name, prefix); err != nil {
+				t.Fatalf("%s#%s: %v", pkg, name, err)
+			}
+		}
+		if strings.HasPrefix(name, prefix) {
+			key := pkg + "#" + name
+			if expected[key] {
+				t.Fatalf("duplicate scenario %s", key)
+			}
+			expected[key] = true
 		}
 	}
-	if passed != 8 {
-		t.Fatalf("consumer scenarios passed: %d, want 8", passed)
+	if err := requireBaseline(expected, prefix); err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("all %d consumer scenarios passed", passed)
+	return expected
+}
+
+func requireBaseline(expected map[string]bool, prefix string) error {
+	for _, name := range requiredScenarios(prefix) {
+		if !expected[name] {
+			return fmt.Errorf("missing baseline scenario %s", name)
+		}
+	}
+	return nil
+}
+
+func compareEvents(expected map[string]bool, output string) error {
+	actual := map[string]bool{}
+	decoder := json.NewDecoder(strings.NewReader(output))
+	for decoder.More() {
+		var event struct {
+			Action  string `json:"Action"`
+			Package string `json:"Package"`
+			Test    string `json:"Test"`
+		}
+		if err := decoder.Decode(&event); err != nil {
+			return err
+		}
+		if event.Action == "fail" || (event.Action == "skip" && event.Test != "") {
+			return fmt.Errorf("%s %s %s", event.Action, event.Package, event.Test)
+		}
+		if event.Test == "" && (event.Action == "pass" || event.Action == "skip") {
+			actual[event.Package] = true
+		}
+		if event.Action == "pass" && event.Test != "" && !strings.Contains(event.Test, "/") {
+			actual[event.Package+"#"+event.Test] = true
+		}
+	}
+	if len(expected) == 0 || !maps.Equal(expected, actual) {
+		return fmt.Errorf(
+			"inventory mismatch: want %v got %v",
+			slices.Sorted(maps.Keys(expected)),
+			slices.Sorted(maps.Keys(actual)),
+		)
+	}
+	return nil
+}
+
+func internalPath(path string) bool {
+	return path == modulePath || strings.HasPrefix(path, modulePath+"/")
+}
+
+func declaredScenarios(t *testing.T, packages string) [][3]string {
+	t.Helper()
+	// Share Make's AST inventory, even if TestMain suppresses go test -list.
+	cmd := exec.CommandContext(t.Context(), goBinary(), "run", filepath.Join(rootDir(t), "scripts", "discovery.go"))
+	isolateProcess(cmd)
+	cmd.WaitDelay = time.Second
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	cmd.Stdin = strings.NewReader(packages)
+	data, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("discover archive declarations: %v", err)
+	}
+	var rows [][3]string
+	dec := json.NewDecoder(bytes.NewReader(data))
+	for dec.More() {
+		var row [3]string
+		if err := dec.Decode(&row); err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func checkTaggedName(name, prefix string) error {
+	if !strings.HasPrefix(name, prefix) {
+		return fmt.Errorf("tagged test outside %s filter: %s", prefix, name)
+	}
+	return nil
+}
+
+func ordinaryFiles(t *testing.T, dir string, env []string) map[string]bool {
+	t.Helper()
+	ordinary := map[string]bool{}
+	files := mustRun(
+		t,
+		dir,
+		env,
+		goBinary(),
+		"list",
+		"-mod=mod",
+		"-race",
+		"-json=ImportPath,TestGoFiles,XTestGoFiles",
+		"./...",
+	)
+	base := json.NewDecoder(strings.NewReader(files))
+	for base.More() {
+		var pkg struct {
+			ImportPath   string   `json:"ImportPath"`
+			TestGoFiles  []string `json:"TestGoFiles"`
+			XTestGoFiles []string `json:"XTestGoFiles"`
+		}
+		if err := base.Decode(&pkg); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range slices.Concat(pkg.TestGoFiles, pkg.XTestGoFiles) {
+			ordinary[pkg.ImportPath+"/"+name] = true
+		}
+	}
+	return ordinary
+}
+
+func goBinary() string {
+	if name := os.Getenv("GO"); name != "" {
+		return name
+	}
+	return "go"
 }

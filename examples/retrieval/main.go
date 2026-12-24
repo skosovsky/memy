@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/skosovsky/memy"
+	"github.com/skosovsky/memy/envelope"
 	"github.com/skosovsky/memy/reference"
 	"github.com/skosovsky/memy/store/memory"
 )
@@ -88,12 +90,12 @@ func (s scriptedSearch) Search(
 }
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
-func run() error {
+func run(out io.Writer) error {
 	ctx := context.Background()
 	scope := memy.Scope{Tenant: "demo", Namespace: "runbooks", Subject: "oncall"}
 	actor := Operator{ID: "sergey"}
@@ -176,7 +178,7 @@ func run() error {
 		Search: memy.SearchOptions{MaxCandidates: candidateLimit, Minimum: nil},
 		Limit:  recallLimit,
 	}
-	return demonstrateRetrieval(ctx, engine, actor, scope, query, search, dense, options)
+	return demonstrateRetrieval(ctx, out, engine, actor, scope, query, search, dense, options)
 }
 
 func seedRunbooks(
@@ -247,10 +249,12 @@ const (
 	retentionHours = 24
 	rrfOffset      = 60
 	recallLimit    = 3
+	maxBodyBytes   = 1 << 20
 )
 
 func demonstrateDegraded(
 	ctx context.Context,
+	out io.Writer,
 	engine *memy.Engine[Incident, SourceRef, Operator],
 	actor Operator,
 	scope memy.Scope,
@@ -288,7 +292,8 @@ func demonstrateDegraded(
 	if uint64(len(degradedRaw)) != degraded.Budget.Used || degraded.Budget.Used > limit {
 		return errors.New("degraded output exceeded strict budget")
 	}
-	fmt.Printf(
+	fmt.Fprintf(
+		out,
 		"Partial failure: coverage=%+v checked=%d filtered=%d truncated=%t omissions=%+v bytes=%d\n",
 		degraded.Coverage,
 		degraded.Progress.CanonicalChecked,
@@ -297,7 +302,8 @@ func demonstrateDegraded(
 		degraded.Omissions,
 		len(degradedRaw),
 	)
-	fmt.Println(
+	fmt.Fprintln(
+		out,
 		"Fixture proves contract behavior; it does not measure production retrieval quality or external backend billing.",
 	)
 	return nil
@@ -338,6 +344,7 @@ func singleProjectionBody(
 
 func demonstrateRetrieval(
 	ctx context.Context,
+	out io.Writer,
 	engine *memy.Engine[Incident, SourceRef, Operator],
 	actor Operator,
 	scope memy.Scope,
@@ -360,7 +367,8 @@ func demonstrateRetrieval(
 		return err
 	}
 	for _, record := range ranked.Records {
-		fmt.Printf("RRF %s score=%.6f signals=%+v\n", record.Record.ID, record.Score.Value, record.Signals)
+		fmt.Fprintf(
+			out, "RRF %s score=%.6f signals=%+v\n", record.Record.ID, record.Score.Value, record.Signals)
 	}
 	projector := reference.ProjectorFunc[Incident, SourceRef, Incident]{
 		PolicyVersion: "projection/v1",
@@ -411,10 +419,12 @@ func demonstrateRetrieval(
 	if err != nil {
 		return err
 	}
-	raw, err := json.Marshal(final)
+	// Storing this body requires a dependency on the omitted records too.
+	body, err := envelope.PrepareJSON(scope, final, maxBodyBytes)
 	if err != nil {
 		return err
 	}
+	raw := body.Data
 	if uint64(len(raw)) != final.Budget.Used || final.Budget.Used > final.Budget.Limit || !final.Budget.Exact ||
 		len(final.Omissions) != 2 ||
 		len(final.Projections) != 1 {
@@ -425,6 +435,8 @@ func demonstrateRetrieval(
 		final.Projections[0].ExpiresAt.IsZero() {
 		return errors.New("projection metadata lost")
 	}
-	fmt.Printf("Final body (%d/%d bytes/json, receipt excluded): %s\n", len(raw), limit, raw)
-	return demonstrateDegraded(ctx, engine, actor, scope, query, search, dense, options, projector, budget, limit)
+	fmt.Fprintf(
+		out, "Final body (%d/%d bytes/json, receipt excluded): %s\n", len(raw), limit, raw)
+	fmt.Fprintf(out, "Dependencies: %+v\n", body.Lineage)
+	return demonstrateDegraded(ctx, out, engine, actor, scope, query, search, dense, options, projector, budget, limit)
 }

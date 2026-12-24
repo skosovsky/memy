@@ -39,10 +39,10 @@ func managedRaceCase(t *testing.T, backend string) {
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-			if stageErr := index.Stage(ctx, f.scope, memy.Candidate{RecordID: receipt.RecordID, Revision: receipt.Revision}); stageErr != nil {
+			if stageErr := index.Stage(ctx, fence, memy.Candidate{RecordID: receipt.RecordID, Revision: receipt.Revision}); stageErr != nil {
 				return stageErr
 			}
-			return summary.Put(ctx, "in-flight-summary", f.scope, lineage, []byte("private derived artifact"))
+			return summary.Put(ctx, "in-flight-summary", fence, lineage, []byte("private derived artifact"))
 		})
 	}()
 	<-entered
@@ -59,14 +59,14 @@ func managedRaceCase(t *testing.T, backend string) {
 	close(release)
 	writeErr := <-writeDone
 	purged, purgeErr := fullForget(ctx, f.engine, f.actor, f.scope, "assist", request)
-	lateAckErr := index.Acknowledge(ctx, receipt.Visibility)
+	lateAckErr := index.Acknowledge(ctx, fence, receipt.Visibility)
 	lateWriteErr := f.engine.WithDerivedWrite(ctx, f.actor, fence, "assist", lineage,
 		func(context.Context) error { return errors.New("stale callback must not run") })
 	// Assert: completed in-flight writes are purged; post-revoke writes stay fenced.
 	if !errors.Is(blockedErr, context.DeadlineExceeded) || writeErr != nil || purgeErr != nil ||
 		purged.State != memy.PurgeComplete ||
-		summary.Contains("in-flight-summary") ||
-		!errors.Is(lateAckErr, memy.ErrNotFound) ||
+		summary.Contains(f.scope, "in-flight-summary") ||
+		!errors.Is(lateAckErr, memy.ErrStaleInput) ||
 		!errors.Is(lateWriteErr, memy.ErrStaleInput) {
 		t.Fatalf(
 			"blocked=%v write=%v purge=%+v err=%v ack=%v late=%v",

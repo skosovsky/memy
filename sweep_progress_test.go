@@ -288,3 +288,122 @@ func TestSweepProgressPreservesFinalAcknowledgements(t *testing.T) {
 		})
 	}
 }
+
+type purgeRefreshStore struct {
+	memy.Store
+
+	first *countPurge
+	fail  bool
+}
+
+func (s *purgeRefreshStore) FencedView(ctx context.Context, scope memy.Scope, fn func(memy.Bucket) error) error {
+	if s.fail && s.first.calls.Load() == 1 {
+		return memy.ErrUnavailable
+	}
+	return s.Store.FencedView(ctx, scope, fn)
+}
+
+func TestSweepProgressOnPurgeRefreshFailure(t *testing.T) {
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			// Arrange. Fail the refresh between the first durable ack and the next dispatch.
+			store := &purgeRefreshStore{Store: raceStore(t, backend)}
+			f, index, summary := withSinksStore(t, store)
+			store.first = &countPurge{Sink: index}
+			second := &countPurge{Sink: summary}
+			f.config.Sinks = []memy.Sink{store.first, second}
+			f.config.Retention = reference.Retain[preference]{
+				Version:   "retention/v1",
+				ExpiresAt: f.clock.Now().Add(time.Hour),
+			}
+			f = reloadEngine(t, f)
+			staged(t, f, index, summary)
+			f.clock.Advance(2 * time.Hour)
+			req := memy.SweepRequest{OperationID: "refresh", Limit: 256, MaxBytes: 1 << 20}
+
+			// Act.
+			store.fail = true
+			partial, err := f.engine.Sweep(t.Context(), f.actor, f.scope, "assist", req)
+			before := second.calls.Load()
+			store.fail = false
+			resumed, resumeErr := fullSweep(t.Context(), f.engine, f.actor, f.scope, "assist", req.OperationID)
+
+			// Assert. The same fixture with two committed callbacks charges 13 units.
+			if !errors.Is(err, memy.ErrUnavailable) || partial.Complete || partial.BudgetCharged != 12 ||
+				len(partial.Records) != 1 {
+				t.Fatalf("partial=%+v err=%v", partial, err)
+			}
+			receipt := partial.Records[0]
+			if receipt.State != memy.PurgePending || !receipt.Sinks[0].Acknowledged || receipt.Sinks[1].Acknowledged ||
+				before != 0 {
+				t.Fatalf("receipt=%+v second calls=%d", receipt, before)
+			}
+			if resumeErr != nil || !resumed.Complete || store.first.calls.Load() != 1 || second.calls.Load() != 1 {
+				t.Fatalf(
+					"resume=%+v err=%v calls=%d/%d",
+					resumed,
+					resumeErr,
+					store.first.calls.Load(),
+					second.calls.Load(),
+				)
+			}
+		})
+	}
+}
+
+type cancelAfterSweepCommit struct {
+	memy.Store
+
+	cancel context.CancelFunc
+}
+
+func (s *cancelAfterSweepCommit) Update(ctx context.Context, scope memy.Scope, fn func(memy.Bucket) error) error {
+	err := s.Store.Update(ctx, scope, fn)
+	if err == nil && s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
+	return err
+}
+
+func TestSweepProgressPreservesInitialRevocation(t *testing.T) {
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			// Arrange: expire one record, then cancel after Sweep commits its first step.
+			store := &cancelAfterSweepCommit{Store: raceStore(t, backend)}
+			f, index, summary := withSinksStore(t, store)
+			f.config.Retention = reference.Retain[preference]{
+				Version:   "retention/v1",
+				ExpiresAt: f.clock.Now().Add(time.Hour),
+			}
+			f = reloadEngine(t, f)
+			staged(t, f, index, summary)
+			f.clock.Advance(2 * time.Hour)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			store.cancel = cancel
+			req := memy.SweepRequest{OperationID: "initial-revocation", Limit: 256, MaxBytes: 1 << 20}
+
+			// Act.
+			partial, err := f.engine.Sweep(ctx, f.actor, f.scope, "assist", req)
+
+			// Assert.
+			if !errors.Is(err, context.Canceled) || partial.Complete || partial.BudgetCharged != 1 ||
+				len(partial.Records) != 1 {
+				t.Fatalf("partial=%+v err=%v", partial, err)
+			}
+			initial := partial.Records[0]
+			if initial.State != memy.RevocationCommitted || initial.Batch.OperationID == "" {
+				t.Fatalf("initial receipt=%+v", initial)
+			}
+			resumed, err := fullSweep(t.Context(), f.engine, f.actor, f.scope, "assist", req.OperationID)
+			if err != nil || !resumed.Complete || len(resumed.Records) != 1 {
+				t.Fatalf("resumed=%+v err=%v", resumed, err)
+			}
+			if final := resumed.Records[0]; final.State != memy.PurgeComplete ||
+				final.Batch.OperationID != initial.Batch.OperationID || final.Batch.Epoch != initial.Batch.Epoch {
+				t.Fatalf("initial=%+v final=%+v", initial, final)
+			}
+		})
+	}
+}

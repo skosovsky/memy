@@ -14,8 +14,8 @@ import (
 func TestRestrictedRecallAndProjectionNeverExposeFieldsToPolicies(t *testing.T) {
 	// Arrange: the visible index refers to private content; safe field projection is unsupported.
 	f, index, summary := withSinks(t)
-	receipt, _ := staged(t, f, index, summary)
-	if ackErr := index.Acknowledge(context.Background(), receipt.Visibility); ackErr != nil {
+	receipt, fence := staged(t, f, index, summary)
+	if ackErr := index.Acknowledge(context.Background(), fence, receipt.Visibility); ackErr != nil {
 		t.Fatal(ackErr)
 	}
 	f.policy.RestrictFields(f.actor.actor, f.scope, []string{"key"})

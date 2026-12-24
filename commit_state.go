@@ -31,7 +31,7 @@ func (e *Engine[P, R, A]) commitOperation(
 	if exists {
 		return e.replayCommit(ctx, authority, scope, purpose, decision, request, op)
 	}
-	proposal, acceptanceErr := e.acceptedProposal(ctx, b, scope, decision, request)
+	proposal, acceptanceErr := e.acceptedProposal(ctx, b, scope, purpose, decision, request)
 	if acceptanceErr != nil {
 		return CommitReceipt{}, acceptanceErr
 	}
@@ -89,6 +89,7 @@ func (e *Engine[P, R, A]) acceptedProposal(
 	ctx context.Context,
 	b Bucket,
 	scope Scope,
+	purpose string,
 	decision Decision,
 	request CommitRequest,
 ) (proposalDisk, error) {
@@ -108,7 +109,7 @@ func (e *Engine[P, R, A]) acceptedProposal(
 	); readErr != nil {
 		return proposalDisk{}, errors.Join(ErrStaleAcceptance, readErr)
 	}
-	if !acceptanceMatches(p, acceptance, request.Acceptance, decision, scope, e.config.Clock.Now()) {
+	if !acceptanceMatches(p, acceptance, request.Acceptance, decision, scope, purpose, e.config.Clock.Now()) {
 		return proposalDisk{}, ErrStaleAcceptance
 	}
 	if validationErr := e.validateInputs(ctx, b, scope, p); validationErr != nil {
@@ -122,9 +123,11 @@ func acceptanceMatches(
 	stored, requested Acceptance,
 	decision Decision,
 	scope Scope,
+	purpose string,
 	now time.Time,
 ) bool {
-	return sameAcceptance(stored, requested) && stored.ProposalID == p.ID && stored.Digest == p.Digest &&
+	return sameAcceptance(stored, requested) && stored.Purpose == purpose &&
+		stored.ProposalID == p.ID && stored.Digest == p.Digest &&
 		stored.ProposalRevision == p.Revision &&
 		p.State == Accepted &&
 		stored.Actor == decision.Actor &&
@@ -271,5 +274,5 @@ func persistCommit(
 func sameAcceptance(a, b Acceptance) bool {
 	return a.ProposalID == b.ProposalID && a.ProposalRevision == b.ProposalRevision &&
 		a.Digest == b.Digest && a.Actor == b.Actor && a.Scope == b.Scope &&
-		a.PolicyVersion == b.PolicyVersion && a.ExpiresAt.Equal(b.ExpiresAt)
+		a.Purpose == b.Purpose && a.PolicyVersion == b.PolicyVersion && a.ExpiresAt.Equal(b.ExpiresAt)
 }
