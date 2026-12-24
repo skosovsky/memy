@@ -6,6 +6,12 @@ GOWORK=off. Test discovery and release archive checks require Python 3.9 or newe
 
 | Command | Scope |
 |---|---|
+| `make setup` | Download and verify modules and install the pinned Go tools. On a minimal Debian 12 image run `bash scripts/setup.sh` first. |
+| `make build` | Compile all module packages. No service is started. |
+| `make run` | Run the lifecycle example with temporary SQLite data. |
+| `make vet` | Run go vet across all modules. |
+| `make fmt` | Apply the configured Go formatters. Review the diff. |
+| `make check` | Build, vet, check formatting and lint, then run ordinary Go tests with caching and a 45 minute package timeout. |
 | `make modules` | List all discovered development modules. |
 | `make test` | Fresh ordinary race tests across all modules. |
 | `make test-integration` | Files with integration build tag; execute TestIntegration… functions only. |
@@ -27,8 +33,14 @@ GOWORK=off go test -race -tags=e2e -run '^TestE2E' ./...
 ```
 
 Recipes use tools from PATH and explicitly propagate command failures.
-CI runs lint, unit, integration and e2e. Install the pinned scanner with
-`go install golang.org/x/vuln/cmd/govulncheck@v1.11.0` before unit tests.
+CI runs `make setup`, `make check`, fresh race tests, integration and e2e.
+Setup reads the Go version from go.mod. It installs golangci-lint v2.14.0
+and govulncheck v1.11.0 in .tools/bin if matching versions are missing.
+For direct Go commands prepend that directory to PATH from the repository root.
+Use `make check` after setup for local verification. To reproduce a failed case,
+change to the failing module and use `GOWORK=off go test -count=1 -v -run NAME ./...`
+with its original build tags and race flag. Inspect the first failed package.
+For race diagnostics retain the full report.
 The scanner test uses a synthetic offline database. For a release, run the
 [full matrix](release/runbook.md) on source and review the candidate log.
 Each test profile lists available tests by package and reports JSON events.
