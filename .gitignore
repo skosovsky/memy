@@ -46,3 +46,14 @@ coverage.xml
 # OS
 .DS_Store
 Thumbs.db
+
+# Local configuration, workspace notes and tool caches
+.env.*
+!.env.example
+.cursor/
+.cache/
+.tools/
+__pycache__/
+*.pyc
+*.prof
+*.testlog
