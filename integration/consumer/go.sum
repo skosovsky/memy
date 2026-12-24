@@ -10,6 +10,8 @@ github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 h1:1EYB5IzjZawrrnELUi78f9fPu57Hu
 github.com/santhosh-tekuri/jsonschema/v6 v6.0.3/go.mod h1:JXeL+ps8p7/KNMjDQk3TCwPpBy0wYklyWTfbkIzdIFU=
 github.com/skosovsky/contexty v0.14.2 h1:pegMQNY2F1996awsjkRrklfGk+JgBO2SyCh0/JG7BLg=
 github.com/skosovsky/contexty v0.14.2/go.mod h1:uoFZKam56FLEE82JO62DD50Yf+ro/x2GpQ4ncqnwjlc=
+github.com/skosovsky/memy v0.5.0 h1:2qAUGhd+EsORxZO9N8xyasa+E/vTdude5XV/oX3949E=
+github.com/skosovsky/memy v0.5.0/go.mod h1:v2fZLWCDSY8Fn4/86VoabatCl8u795bZbjFi58xRPxg=
 github.com/skosovsky/ragy v0.11.1 h1:R84Skw8ibpANIk2SQ+TzxWmJXYoa/+w5BApWHwiiNP8=
 github.com/skosovsky/ragy v0.11.1/go.mod h1:czJrWaKvukDTD9TbQJgz5oGPlgAnSQ4tUlCdoqwXlMg=
 github.com/skosovsky/toolsy v0.22.2 h1:natrf0p3L4kiu1E8FjNbXk0jwLqceihTpAmhT9rsM4A=
