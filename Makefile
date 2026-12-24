@@ -65,3 +65,31 @@ vuln:
 		printf '[vuln] %s\n' "$$module"; \
 		(cd "$$module" && govulncheck -db "$$db" ./...) || exit $$?; \
 	done
+
+# Setup keeps installed tools out of the published modules.
+ifneq ($(wildcard .tools/bin),)
+export PATH := $(CURDIR)/.tools/bin:$(PATH)
+endif
+
+.PHONY: setup build vet fmt check run
+setup:
+	@bash scripts/setup.sh
+
+build vet fmt:
+	@set -e; for module in $(MODULES); do \
+		printf '\n[%s] %s\n' '$@' "$$module"; \
+		(cd "$$module" && $(if $(filter fmt,$@),golangci-lint fmt,go $@) ./...); \
+	done
+
+# Keep the fresh race and network-dependent profiles separate.
+check:
+	@$(MAKE) build
+	@$(MAKE) vet
+	@$(MAKE) lint
+	@set -e; for module in $(MODULES); do \
+		printf '\n[check] %s\n' "$$module"; \
+		(cd "$$module" && go test -timeout=45m ./...); \
+	done
+
+run:
+	@go run ./examples/lifecycle
