@@ -15,12 +15,24 @@ ports и lifecycle; работает без сети, API keys и соседни
 `domain`, `history` и `retrieval`, нужны CGO и компилятор C. Ядро и адаптер в памяти
 работают без CGO. Версия драйвера `github.com/mattn/go-sqlite3 v1.14.55`.
 
-Для проверок и выпуска нужен Python 3.9 или новее. Соберите инструменты той же версией Go, которой собираете проект, и добавьте каталог установки в PATH.
+Карта репозитория и задачи находятся в [docs/README.md](docs/README.md).
+Начните с [AGENTS.md](AGENTS.md). В Git-клоне с Bash, Make, Git,
+Python 3.9+ и Go выполните из корня
 
 ```sh
-go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
-go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
-make lint
+make setup
+make run
+make check
+```
+
+В чистом Debian 12 вместо первого шага запустите `bash scripts/setup.sh` с правами
+на установку пакетов. Скрипт рассчитан на amd64 и arm64. Make видит
+установленные инструменты в `.tools/bin`. Для прямых команд Go выполните
+`export PATH="$PWD/.tools/bin:$PATH"`. Настройки описаны в [.env.example](.env.example).
+
+Перед отправкой изменений повторите дополнительные проверки CI
+
+```sh
 make test
 make test-integration
 make test-e2e
