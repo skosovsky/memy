@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/skosovsky/contexty v0.14.2
-	github.com/skosovsky/memy v0.4.2
+	github.com/skosovsky/memy v0.5.0
 	github.com/skosovsky/ragy v0.11.1
 	github.com/skosovsky/toolsy v0.22.2
 	github.com/skosovsky/toolsy/toolkits/memory v0.22.2
