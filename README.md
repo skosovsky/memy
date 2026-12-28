@@ -30,7 +30,8 @@ make check
 установленные инструменты в `.tools/bin`. Для прямых команд Go выполните
 `export PATH="$PWD/.tools/bin:$PATH"`. Настройки описаны в [.env.example](.env.example).
 
-Перед отправкой изменений повторите дополнительные проверки CI
+GitHub CI отключён. Перед отправкой проверьте коммит через
+[`make act`](docs/verification.md#local-ci). Для отдельных прогонов используйте
 
 ```sh
 make test
@@ -243,7 +244,7 @@ SHA256 `b39c2bda626b751dfbd035669d6e67852d8e25898ce547819e2ed82c5e9880e1`) по�
 ## Установка и релиз
 
 ```sh
-go get github.com/skosovsky/memy@v0.5.0
+go get github.com/skosovsky/memy@v0.5.1
 ```
 
 Переход с v0.4.2 требует правок кода и переноса данных. Порядок описан в [NOTICE v0.5.0](docs/releases/v0.5.0/NOTICE.md).
@@ -276,4 +277,4 @@ published baseline — через `make test-e2e`. Peers закреплены в
 core не получает их импортов. Все три обнаруженных модуля публикуются.
 
 Проверки используют временные artifacts и изолированный module cache.
-Published baseline — v0.4.2; `MEMY_REF` выбирает другую точную версию.
+Published baseline — v0.5.1; `MEMY_REF` выбирает другую точную версию.

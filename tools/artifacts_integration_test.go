@@ -52,7 +52,7 @@ func TestIntegrationReleaseArtifacts(t *testing.T) {
 	}
 	// Act / Assert: actual external Go resolution, compilation and executable example.
 	consume(t, version, env, paths)
-	importAdapters(t, version, env)
+	importAdapters(t, version, env, false)
 	runDomainExample(t, version, env)
 }
 
@@ -90,43 +90,6 @@ func runDomainExample(t *testing.T, version string, env []string) {
 	}
 	if !strings.Contains(packages, modulePath+"/store/memory") || strings.Contains(packages, "sqlite") {
 		t.Errorf("unexpected packages:\n%s", packages)
-	}
-}
-
-// importAdapters builds a program for each bridge package alone, from an empty
-// module and the published archives. One must not bring in the other, toolsy or a
-// database driver.
-func importAdapters(t *testing.T, version string, env []string) {
-	t.Helper()
-	const consumer = modulePath + "/integration/consumer"
-	for name, unwanted := range map[string][]string{
-		"ragy":     {"github.com/skosovsky/contexty", "github.com/skosovsky/toolsy", "github.com/mattn/go-sqlite3"},
-		"contexty": {"github.com/skosovsky/ragy", "github.com/skosovsky/toolsy", "github.com/mattn/go-sqlite3"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			// Arrange.
-			dir := t.TempDir()
-			mustRun(t, dir, env, goBinary(), "mod", "init", "example.invalid/adapter")
-			mustRun(t, dir, env, goBinary(), "mod", "edit",
-				"-require="+consumer+"@"+version, "-require="+modulePath+"@"+version)
-			write(t, filepath.Join(dir, "main.go"),
-				fmt.Appendf(nil, "package main\n\nimport _ %q\n\nfunc main() {}\n", consumer+"/"+name))
-			// Act.
-			mustRun(t, dir, env, goBinary(), "mod", "tidy")
-			mustRun(t, dir, env, goBinary(), "run", ".")
-			packages := mustRun(t, dir, env, goBinary(), "list", "-deps", ".")
-			manifest := string(read(t, filepath.Join(dir, "go.mod")))
-			// Assert.
-			if !strings.Contains(packages, "github.com/skosovsky/"+name+"/") &&
-				!strings.Contains(packages, "github.com/skosovsky/"+name+"\n") {
-				t.Fatalf("%s is not used: %s", name, packages)
-			}
-			for _, path := range unwanted {
-				if strings.Contains(packages, path) || strings.Contains(manifest, path) {
-					t.Errorf("%s brings in %s\n%s\n%s", name, path, manifest, packages)
-				}
-			}
-		})
 	}
 }
 

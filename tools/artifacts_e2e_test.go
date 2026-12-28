@@ -11,7 +11,7 @@ import (
 func TestE2EPublishedRelease(t *testing.T) {
 	version := os.Getenv("MEMY_REF")
 	if version == "" {
-		version = "v0.4.2"
+		version = "v0.5.1"
 	}
 	paths := []string{modulePath, modulePath + "/integration/consumer", modulePath + "/tools"}
 	env := []string{
@@ -25,4 +25,5 @@ func TestE2EPublishedRelease(t *testing.T) {
 		"GOMODCACHE=" + filepath.Join(t.TempDir(), "modcache"),
 	}
 	consume(t, version, env, paths)
+	importAdapters(t, version, env, true)
 }

@@ -435,3 +435,45 @@ func goBinary() string {
 	}
 	return "go"
 }
+
+// importAdapters builds a program for each bridge package alone, from an empty
+// module and the published archives. One must not bring in the other, toolsy or a
+// database driver.
+func importAdapters(t *testing.T, version string, env []string, published bool) {
+	t.Helper()
+	const consumer = modulePath + "/integration/consumer"
+	for name, unwanted := range map[string][]string{
+		"ragy":     {"github.com/skosovsky/contexty", "github.com/skosovsky/toolsy", "github.com/mattn/go-sqlite3"},
+		"contexty": {"github.com/skosovsky/ragy", "github.com/skosovsky/toolsy", "github.com/mattn/go-sqlite3"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Arrange.
+			dir := t.TempDir()
+			mustRun(t, dir, env, goBinary(), "mod", "init", "example.invalid/adapter")
+			if published {
+				mustRun(t, dir, env, goBinary(), "get", consumer+"/"+name+"@"+version)
+			} else {
+				mustRun(t, dir, env, goBinary(), "mod", "edit",
+					"-require="+consumer+"@"+version, "-require="+modulePath+"@"+version)
+			}
+			write(t, filepath.Join(dir, "main.go"),
+				fmt.Appendf(nil, "package main\n\nimport _ %q\n\nfunc main() {}\n", consumer+"/"+name))
+			// Act.
+			mustRun(t, dir, env, goBinary(), "mod", "tidy")
+			mustRun(t, dir, env, goBinary(), "run", ".")
+			packages := mustRun(t, dir, env, goBinary(), "list", "-deps", ".")
+			manifest := string(read(t, filepath.Join(dir, "go.mod")))
+			// Assert.
+			if !strings.Contains(packages, "github.com/skosovsky/"+name+"/") &&
+				!strings.Contains(packages, "github.com/skosovsky/"+name+"\n") {
+				t.Fatalf("%s is not used: %s", name, packages)
+			}
+			checkResolvedModules(t, dir, env, []string{modulePath, consumer}, version)
+			for _, path := range unwanted {
+				if strings.Contains(packages, path) || strings.Contains(manifest, path) {
+					t.Errorf("%s brings in %s\n%s\n%s", name, path, manifest, packages)
+				}
+			}
+		})
+	}
+}
