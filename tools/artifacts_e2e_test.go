@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/mod/semver"
 )
 
 func TestE2EPublishedRelease(t *testing.T) {
@@ -25,5 +27,9 @@ func TestE2EPublishedRelease(t *testing.T) {
 		"GOMODCACHE=" + filepath.Join(t.TempDir(), "modcache"),
 	}
 	consume(t, version, env, paths)
+	if semver.Compare(version, "v0.5.0") < 0 {
+		t.Logf("%s predates standalone adapters", version)
+		return
+	}
 	importAdapters(t, version, env, true)
 }

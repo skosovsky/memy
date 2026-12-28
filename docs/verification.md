@@ -107,7 +107,7 @@ From a full clone run `make act` on the committed SHA. It needs act 0.2.97,
 Docker (tested with 29.9.2), network access and Linux arm64 support.
 The script pins catthehacker/ubuntu by digest, clones HEAD without local
 files, uses an empty HOME and passes no personal env, vars or secrets.
-Its fixtures exercise PR to main, push to main and a synthetic v0.5.2 tag.
+Run only one memy workflow at a time per Docker daemon. Its fixtures exercise PR to main, push to main and a synthetic v0.5.2 tag.
 No refs are pushed. The only job is check, with no matrix or dependencies.
 Require three completed jobs and inspect the step output, including skips.
 A dry run, an empty plan or a missing job cannot establish acceptance.
@@ -122,4 +122,4 @@ The second graph selects ragy v0.12.2, contexty v0.14.4 and toolsy plus its
 memory and rag toolkits at v0.22.5. Run both with CGO and a C compiler.
 For ragy expect a skip of TestSearchConformance/exact_visibility_bindings
 and a pass of TestMinimumAcrossPublication. The adapter rejects Minimum.
-Published e2e also installs each adapter separately and checks the build graph.
+Starting with v0.5.0, published e2e also installs each adapter separately and checks the build graph.
