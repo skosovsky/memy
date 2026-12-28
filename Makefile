@@ -21,6 +21,7 @@ lint:
 		printf '\n[lint] %s\n' "$$module"; \
 		(cd "$$module" && golangci-lint fmt --diff && golangci-lint run --allow-serial-runners ./...) || exit $$?; \
 	done
+	@bash scripts/check-exhaustive.sh
 
 # Apply Go fixes, formatting and automatic lint fixes.
 fix:
@@ -90,6 +91,13 @@ check:
 		printf '\n[check] %s\n' "$$module"; \
 		(cd "$$module" && go test -timeout=45m ./...); \
 	done
+
+.PHONY: act test-profiles
+act:
+	@bash scripts/act.sh
+
+test-profiles:
+	@bash scripts/consumer-profiles.sh
 
 run:
 	@go run ./examples/lifecycle

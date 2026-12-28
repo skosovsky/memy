@@ -41,8 +41,8 @@ if [[ $(go env GOVERSION 2>/dev/null || true) != "go$version" ]]; then
 fi
 go version
 [[ $(go env GOVERSION) == "go$version" ]]
-if ! golangci-lint --version 2>/dev/null | grep -F 'version 2.14.0 ' >/dev/null; then
-    go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
+if ! "$GOBIN/golangci-lint" --version 2>/dev/null | grep -F 'version 2.16.0 ' >/dev/null; then
+    go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 fi
 if ! command -v govulncheck >/dev/null ||
     ! go version -m "$(command -v govulncheck)" | grep -E 'mod[[:space:]]+golang.org/x/vuln[[:space:]]+v1\.11\.0[[:space:]]' >/dev/null; then

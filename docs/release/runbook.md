@@ -77,11 +77,11 @@ it using its original tooling revision before using the new script.
 
 ## Verification
 
-Go tooling tests exercise the protocol against disposable bare repositories, including nested modules. Candidate integration checks validate every artifact and consumer composition. Published e2e checks use the pinned memy v0.4.2 baseline by default. These checks never publish to production. CI runs the same lint/unit/integration/e2e commands. SQLite requires CGO and a C compiler.
+Go tooling tests exercise the protocol against disposable bare repositories, including nested modules. Candidate integration checks validate every artifact and consumer composition. Published e2e checks use the pinned memy v0.5.1 baseline by default. These checks never publish to production. GitHub CI is disabled. Run [local CI](../verification.md#local-ci) on the committed source with `make act`, including both consumer profiles. Record the SHA, three check results and skips. A missing result blocks release. Keep the full candidate matrix below. SQLite requires CGO and a C compiler.
 
 ## Transaction contract
 
-Before preparing a break, run these targets in order on the same clean main
+Before preparing a patch or break, run these targets in order on the same clean main
 commit, without MODULES or test overrides. Capture output outside the tree.
 
 

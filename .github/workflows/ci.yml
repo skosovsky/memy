@@ -23,6 +23,16 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache-dependency-path: '**/go.sum'
+      - name: Keep Git operations unsigned in Make
+        run: |
+          n=${GIT_CONFIG_COUNT:-0}
+          for key in commit.gpgSign tag.gpgSign push.gpgSign; do
+            echo "GIT_CONFIG_KEY_$n=$key" >> "$GITHUB_ENV"
+            echo "GIT_CONFIG_VALUE_$n=false" >> "$GITHUB_ENV"
+            n=$((n+1))
+          done
+          echo "GIT_CONFIG_COUNT=$n" >> "$GITHUB_ENV"
+          echo "GIT_ALLOW_PROTOCOL=https:file" >> "$GITHUB_ENV"
       - name: Install repository tools and dependencies
         run: make setup
       - name: Build, vet, lint and test
@@ -33,3 +43,5 @@ jobs:
         run: make test-integration
       - name: End-to-end tests
         run: make test-e2e
+      - name: Compare minimum and fresh consumer dependencies
+        run: make test-profiles
