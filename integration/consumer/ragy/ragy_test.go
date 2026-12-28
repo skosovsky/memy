@@ -474,3 +474,46 @@ func TestDroppedDocumentIsNeverRanked(t *testing.T) {
 		t.Fatalf("got=%+v ranked=%v err=%v", got, ranked, err)
 	}
 }
+
+func TestMinimumAcrossPublication(t *testing.T) {
+	// Arrange. The host has committed revision 2 but the index may still serve 1.
+	token := memy.VisibilityToken{Scope: scope(), RecordID: "a", Revision: 2}
+	old := document("a", 1)
+	current := old
+	current.Meta.Version = 2
+	for name, test := range map[string]struct {
+		batch memyragy.Batch[meta]
+		want  memy.Version
+	}{
+		"just written": {memyragy.Batch[meta]{Status: memyragy.StatusPending}, 0},
+		"lagging":      {memyragy.Batch[meta]{Status: memyragy.StatusEventual, Documents: documents{old}}, 1},
+		"published":    {memyragy.Batch[meta]{Status: memyragy.StatusReady, Documents: documents{current}}, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			adapter := search(t, config(test.batch))
+			other := scope()
+			other.Subject = "other"
+			options := memy.SearchOptions{MaxCandidates: 1}
+			// Act.
+			got, err := adapter.Search(t.Context(), scope(), "q", options)
+			foreign, foreignErr := adapter.Search(t.Context(), other, "q", options)
+			options.Minimum = &token
+			strict, strictErr := adapter.Search(t.Context(), scope(), "q", options)
+			// Assert.
+			refused(t, strict, strictErr, memy.ErrUnsupported)
+			if err != nil || adapter.Capabilities().Visibility || len(got.Coverage) != 1 ||
+				got.Coverage[0].Status != test.batch.Status || got.Coverage[0].MinimumSatisfied ||
+				len(got.Candidates) != len(test.batch.Documents) {
+				t.Fatalf("got=%+v err=%v", got, err)
+			}
+			if test.want != 0 {
+				refused(t, foreign, foreignErr, memy.ErrScopeViolation)
+				if got.Candidates[0].Revision != test.want {
+					t.Fatalf("got=%+v", got)
+				}
+			} else if foreignErr != nil || len(foreign.Candidates) != 0 {
+				t.Fatalf("foreign=%+v err=%v", foreign, foreignErr)
+			}
+		})
+	}
+}

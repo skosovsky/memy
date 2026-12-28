@@ -2,7 +2,9 @@
 
 Модуль содержит два независимых пакета. Подключайте любой из них отдельно: второй
 адаптер, toolsy и драйвер SQLite в сборку не попадают. Ядро memy от этих
-библиотек не зависит.
+библиотек не зависит. Проверяйте сборку командой `go list -deps .`
+после импорта выбранного пакета и `go mod tidy`. В `go list -m all` видны
+обе библиотеки и toolsy, поскольку у адаптеров общий модуль.
 
 | Пакет | Что делает |
 | --- | --- |
@@ -10,11 +12,11 @@
 | `github.com/skosovsky/memy/integration/consumer/contexty` | Кладёт результат `memy.RecallProjected` в контекст contexty и читает его обратно |
 
 ```bash
-go get github.com/skosovsky/memy/integration/consumer/ragy@v0.5.0
+go get github.com/skosovsky/memy/integration/consumer/ragy@v0.5.1
 ```
 
 ```bash
-go get github.com/skosovsky/memy/integration/consumer/contexty@v0.5.0
+go get github.com/skosovsky/memy/integration/consumer/contexty@v0.5.1
 ```
 
 Если memy уже есть в вашем `go.mod`, а в окружении задан `GOPRIVATE` или `GONOPROXY`
@@ -22,7 +24,7 @@ go get github.com/skosovsky/memy/integration/consumer/contexty@v0.5.0
 Тогда импортируйте пакет в коде и добавьте модуль явно:
 
 ```bash
-go mod edit -require=github.com/skosovsky/memy/integration/consumer@v0.5.0
+go mod edit -require=github.com/skosovsky/memy/integration/consumer@v0.5.1
 ```
 
 ```bash
@@ -65,7 +67,13 @@ go mod tidy
 без изменений.
 
 Адаптер не может доказать, что индекс уже видит точную ревизию, поэтому на запрос с
-`SearchOptions.Minimum` отвечает `ErrUnsupported`.
+`SearchOptions.Minimum` отвечает `ErrUnsupported` до обращения к индексу даже при `ready`.
+Сразу после записи обычный поиск может ничего не найти. Даже найденная
+ревизия не даёт гарантии для следующего запроса. Поэтому `Visibility` и
+`MinimumSatisfied` всегда ложны. Общий тест `exact_visibility_bindings`
+пропускается для этого порта. Отказ проверяет `TestMinimumAcrossPublication`.
+После смены области нельзя использовать документ прежней области.
+После отзыва движок отфильтрует устаревший результат индекса.
 
 **Права в ragy проверяет хост.** memy проверяет свои права и сроки, но не знает о
 сроке доступа ragy. После ответа индекса вызовите `access.Binding.Check` и верните

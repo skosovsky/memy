@@ -45,3 +45,14 @@ created: 2026-12-27
 ## Заметки
 
 По завершении добавь таблицу решений, команды, результаты и ссылку на коммит реализации. Отдельно укажи выявленные ограничения и условия их пересмотра.
+
+### Контракт сравнения
+
+На одних тестах consumer сопоставляем опубликованные API и выбранный граф без replace. Успех требует сохранения типов, оценок, проверки прав и отзыва. Если API сохранился, механическая замена и рекомендуемый вариант совпадают.
+
+| Зависимость | Минимум → стабильный кандидат | Критерий |
+|---|---|---|
+| ragy | [v0.11.1](https://github.com/skosovsky/ragy/tree/v0.11.1/retrieval) → [v0.12.2](https://github.com/skosovsky/ragy/tree/v0.12.2/retrieval) | Document.Meta связывает найденную запись с ревизией. [Binding.Check](https://github.com/skosovsky/ragy/blob/v0.12.2/access/access.go) проверяет права. Ни один не доказывает, что индекс догнал запись. |
+| contexty | [v0.14.2](https://github.com/skosovsky/contexty/tree/v0.14.2) → [v0.14.4](https://github.com/skosovsky/contexty/tree/v0.14.4) | ContextArtifact и SourceRefs сохраняют происхождение при компиляции и очистке. |
+| toolsy | [v0.22.2](https://github.com/skosovsky/toolsy/tree/v0.22.2) → [v0.22.5](https://github.com/skosovsky/toolsy/tree/v0.22.5) | Вызовы [memory](https://github.com/skosovsky/toolsy/tree/v0.22.5/toolkits/memory) и [rag](https://github.com/skosovsky/toolsy/tree/v0.22.5/toolkits/rag) используют тот же результат и границу доступа. |
+| golangci-lint | [v2.14.0](https://github.com/golangci/golangci-lint/blob/v2.14.0/.golangci.reference.yml) → [v2.16.0](https://github.com/golangci/golangci-lint/blob/v2.16.0/.golangci.reference.yml) | config verify, отклонение неполных switch и литерала map именно exhaustive, формат и lint трёх модулей. |
